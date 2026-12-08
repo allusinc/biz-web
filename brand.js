@@ -75,6 +75,8 @@ window.PARTNER_BRAND = {
     }
 
     fill("[data-brand]", B.brandName);
+    var homeLink = document.querySelector(".brand");
+    if (homeLink) homeLink.setAttribute("aria-label", B.brandName + " " + B.serviceName + " 홈");
     fill("[data-brand-mark]", B.brandMark);
     fill("[data-brand-en]", B.brandEn);
     fill("[data-service]", B.serviceName);
