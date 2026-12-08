@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: https://biz-partners-web.workers.dev/sitemap.xml

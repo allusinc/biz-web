@@ -1,0 +1,4 @@
+.assetsignore
+wrangler.jsonc
+test_local.py
+.cf_token
