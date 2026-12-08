@@ -49,7 +49,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-08.5-biz";
+const WORKER_VERSION = "2026-12-08.6-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1191,7 +1191,15 @@ export default {
     }
 
     /* ---------------- static assets (HTML 은 캐시 금지) ---------------- */
-    const res = await env.ASSETS.fetch(request);
+    // 경정청구 전용 사이트: 메인(/)이 곧 경정청구 조회 페이지다.
+    // /refund · /refund.html 로 들어와도 같은 HTML(index.html)을 그대로 렌더한다.
+    let assetRequest = request;
+    if ((request.method === "GET" || request.method === "HEAD") && (url.pathname === "/refund" || url.pathname === "/refund.html" || url.pathname === "/refund/")) {
+      const assetUrl = new URL(request.url);
+      assetUrl.pathname = "/index.html";
+      assetRequest = new Request(assetUrl.toString(), { method: request.method, headers: request.headers });
+    }
+    const res = await env.ASSETS.fetch(assetRequest);
     const ctype = res.headers.get("content-type") || "";
     if (ctype.includes("text/html") || url.pathname.endsWith(".html") || url.pathname === "/" || url.pathname === "") {
       const headers = new Headers(res.headers);
