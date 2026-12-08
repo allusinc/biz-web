@@ -5,7 +5,7 @@
    ─ 다른 세무사·세무법인과 함께 운영할 때 ─────────────────────────────
    아래 PARTNER_BRAND 값만 바꾸면 사이트의 모든 표기가 함께 바뀝니다.
    HTML·worker.js·CSS 는 손대지 않아도 됩니다.
-   (브랜드명, 로고 글자, 서비스명, 제휴 사무소명, 연락처, 문의 이메일,
+   (브랜드명, 로고 글자, 서비스명, 제휴 사무소명, 연락처,
     검색 제목·설명, 역할 안내 문구까지 이 객체 하나에서 나옵니다.)
    ========================================================================== */
 window.PARTNER_BRAND = {
@@ -39,7 +39,9 @@ window.PARTNER_BRAND = {
   ],
   phone: "010-4497-0602",
   tel: "+821044970602",
-  email: "frinion22@gmail.com"
+
+  /* 문의 이메일. 비워 두면 이메일 표기·링크를 아예 그리지 않는다. */
+  email: ""
 };
 
 (function () {
@@ -86,10 +88,14 @@ window.PARTNER_BRAND = {
     fill("[data-partner-short]", B.partnerShort);
     fill("[data-role-notice]", String(B.roleNotice || "").replace("{partner}", B.partnerFirm));
     fill("[data-phone]", B.phone);
-    fill("[data-email]", B.email);
 
     fillHref("[data-phone-link]", "tel:" + B.tel);
-    fillHref("[data-email-link]", "mailto:" + B.email);
+
+    /* 이메일은 값이 있을 때만 채운다. 비어 있으면 빈 mailto: 링크를 만들지 않는다. */
+    if (B.email) {
+      fill("[data-email]", B.email);
+      fillHref("[data-email-link]", "mailto:" + B.email);
+    }
 
     /* 하단 연락처 목록은 contacts 배열에서 그려 넣는다. */
     var holder = document.getElementById("footerContacts");
@@ -108,13 +114,15 @@ window.PARTNER_BRAND = {
         span.appendChild(link);
         holder.appendChild(span);
       }
-      var mail = document.createElement("span");
-      mail.className = "footer-contact";
-      var mailLink = document.createElement("a");
-      mailLink.href = "mailto:" + B.email;
-      mailLink.textContent = B.email;
-      mail.appendChild(mailLink);
-      holder.appendChild(mail);
+      if (B.email) {
+        var mail = document.createElement("span");
+        mail.className = "footer-contact";
+        var mailLink = document.createElement("a");
+        mailLink.href = "mailto:" + B.email;
+        mailLink.textContent = B.email;
+        mail.appendChild(mailLink);
+        holder.appendChild(mail);
+      }
     }
 
     /* 상담 배너의 연락처 줄도 같은 contacts 배열에서 그린다. */
@@ -128,10 +136,12 @@ window.PARTNER_BRAND = {
         a.textContent = ct.name + " " + ct.phone;
         contactLines.appendChild(a);
       }
-      var mailA = document.createElement("a");
-      mailA.href = "mailto:" + B.email;
-      mailA.textContent = B.email;
-      contactLines.appendChild(mailA);
+      if (B.email) {
+        var mailA = document.createElement("a");
+        mailA.href = "mailto:" + B.email;
+        mailA.textContent = B.email;
+        contactLines.appendChild(mailA);
+      }
     }
   }
 
