@@ -116,6 +116,23 @@ window.PARTNER_BRAND = {
       mail.appendChild(mailLink);
       holder.appendChild(mail);
     }
+
+    /* 상담 배너의 연락처 줄도 같은 contacts 배열에서 그린다. */
+    var contactLines = document.getElementById("contactLines");
+    if (contactLines) {
+      contactLines.innerHTML = "";
+      for (var j = 0; j < B.contacts.length; j++) {
+        var ct = B.contacts[j];
+        var a = document.createElement("a");
+        a.href = "tel:" + ct.tel;
+        a.textContent = ct.name + " " + ct.phone;
+        contactLines.appendChild(a);
+      }
+      var mailA = document.createElement("a");
+      mailA.href = "mailto:" + B.email;
+      mailA.textContent = B.email;
+      contactLines.appendChild(mailA);
+    }
   }
 
   if (document.readyState === "loading") {
