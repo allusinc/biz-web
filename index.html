@@ -10,8 +10,9 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://biz-partners-web.frinion22.workers.dev/" />
   <meta name="theme-color" content="#0f2547" />
+  <meta name="build" content="2026-12-09.1" />
   <link rel="canonical" href="https://biz-partners-web.frinion22.workers.dev/" />
-  <script src="/brand.js"></script>
+  <script src="/brand.js?v=20261209a"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
   <link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css" rel="stylesheet" />
   <style>
@@ -1531,6 +1532,12 @@
         reqTxId: json.auth.ReqTxId
       };
       saveAuthToSheet("요청");
+      // 새 인증 세션이므로 2단계 상태를 초기화한다.
+      clearTimeout(comwelPollTimer);
+      comwelAutoStarted = false;
+      comwelSession = null;
+      comwelPollCount = 0;
+      comwelUi = { state: "idle", note: "", showCheck: false, showAuth: false };
       document.getElementById("liveWaitBox").classList.remove("hidden");
       document.getElementById("liveResultBox").classList.add("hidden");
     } catch (e) {
@@ -1563,6 +1570,9 @@
 
       lastLiveData = data;
       renderReport(data);
+      // 1/2 홈택스 완료 → 같은 세션으로 2/2 고용·산재토탈 간편인증을 바로 이어서 보낸다.
+      // (앱 알림이 겹치지 않도록 홈택스 조회가 끝난 뒤에 보낸다)
+      if (!comwelAutoStarted) autoChainComwel();
     } catch (e) {
       errEl.textContent = e.message;
       errEl.classList.remove("hidden");
@@ -1600,6 +1610,12 @@
   }
 
   const esc = (v) => String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  /** 000-00-00000 */
+  function fmtBizNo(v) {
+    const d = String(v == null ? "" : v).replace(/[^0-9]/g, "");
+    return d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : String(v == null ? "" : v);
+  }
 
   function fmtWon(n) {
     const v = Math.round(Number(n) || 0);
@@ -1701,9 +1717,13 @@
     const s = data.bizSummary || {};
     const allBiz = Array.isArray(s.allBiz) ? s.allBiz : [];
     const sel = data.selectedBiz || allBiz[0] || {};
-    const bizName = sel.bizName || s.bizName || "(등록된 사업장 없음)";
-    const bizNo = sel.bizNo || s.bizNo || "-";
-    const bizType = sel.bizType || s.bizType || "-";
+    const bizSource = data.bizSource || s.source || (allBiz.length ? "hometax" : "input");
+    const inputNo = String(sel.bizNo || s.bizNo || liveBizNoValue() || "").replace(/[^0-9]/g, "");
+    const bizNo = inputNo || "-";
+    // 홈택스 사업장 목록이 비어 있어도 "(등록된 사업장 없음)"으로 끝내지 않는다.
+    // 실제 조회에 쓰인 사업자번호를 그대로 보여 준다.
+    const bizName = sel.bizName || s.bizName || (inputNo ? "사업자번호 " + fmtBizNo(inputNo) : "사업장 확인 중");
+    const bizType = sel.bizType || s.bizType || (inputNo ? "직접 입력한 사업자번호로 조회" : "-");
     const addr = sel.addr || s.addr || "-";
     const est = data.estimation || {};
 
@@ -1725,9 +1745,9 @@
       liveSavedSession = sessionKey;
       saveAuthToSheet("완료", {
         bizName: allBiz.map(b => b.bizName).filter(Boolean).join(", ") || bizName,
-        bizNo: allBiz.map(b => b.bizNo).filter(Boolean).join(", ") || bizNo,
+        bizNo: allBiz.map(b => b.bizNo).filter(Boolean).join(", ") || (inputNo || ""),
         addr: allBiz.map(b => b.addr).filter(Boolean).join(" / ") || addr,
-        detail: "보유사업장 " + allBiz.length + "곳 / " + bizType,
+        detail: (allBiz.length ? "보유사업장 " + allBiz.length + "곳" : "홈택스 사업장 목록 0곳(입력번호 사용)") + " / " + bizType,
         fields: fields
       });
     }
@@ -1743,7 +1763,11 @@
               ${active ? "" : `<button type="button" class="mini-btn ghost" style="margin-top:8px;" onclick="selectBiz('${String(b.bizNo || "").replace(/[^0-9]/g, "")}')">이 사업장 조회</button>`}
             </div>`;
         }).join("")
-      : `<div class="biz-card"><div class="biz-title">${esc(bizName)}</div><div class="biz-meta">홈택스에 등록된 사업장을 찾지 못했습니다.</div></div>`;
+      : `<div class="biz-card"><div class="biz-title">${esc(bizName)}</div><div class="biz-meta">${
+          inputNo
+            ? "홈택스 계정에 사업장이 등록되어 있지 않아(또는 목록을 받지 못해) 입력하신 사업자번호로 조회했습니다."
+            : "사업자등록번호를 입력하면 그 번호로 조회합니다."
+        }</div></div>`;
 
     // 환급 가능 여부만 노출 (세액·매출·납부 상세는 고객 화면에 표시하지 않음)
     const maxMan = Number(fields.est_max || 0);
@@ -1787,16 +1811,7 @@
       </div>
       <button type="button" class="mini-btn ghost" onclick="recomputeEstimate()">입력 인원으로 예상 환급 구간 다시 계산</button>
 
-      <div class="comwel-box" id="comwelBox">
-        <h4>📤 고용·산재토탈서비스로 근로자 내역 확인 (선택)</h4>
-        <p>같은 분의 간편인증으로 상시근로자 증감을 확인해 인원 기반 공제를 반영합니다.</p>
-        <button type="button" class="mini-btn" id="comwelAuthBtn" onclick="startComwelAuth()">고용·산재토탈 간편인증 요청</button>
-        <div id="comwelWait" class="hidden" style="margin-top:8px;">
-          <div style="font-size:12px;color:var(--navy);font-weight:700;">📱 스마트폰 승인 후 아래 버튼을 눌러주세요</div>
-          <button type="button" class="mini-btn ghost" id="comwelCheckBtn" onclick="checkComwelData()">승인 완료 · 근로자 내역 불러오기</button>
-        </div>
-        <div id="comwelResult" style="margin-top:6px;font-size:12px;color:var(--muted);"></div>
-      </div>
+      <div class="comwel-box" id="comwelBox">${comwelBoxInner()}</div>
 
       <button type="button" onclick="applyLiveToConsult('${String(bizName).replace(/'/g, "")}','${String(bizNo).replace(/'/g, "")}')" style="width:100%;margin-top:14px;padding:13px;border:none;border-radius:10px;background:var(--navy);color:#fff;font-weight:700;cursor:pointer;">
         이 조회 결과로 무료 정밀 검토 신청하기 →
@@ -1850,7 +1865,8 @@
           taxPaidTotal: d.taxPaidTotal || 0,
           employees: liveEmployees,
           youthEmployees: liveYouth,
-          metro: liveMetro
+          metro: liveMetro,
+          cashSales: (d.cash && d.cash.sales) || 0
         })
       });
       const data = await res.json();
@@ -1862,12 +1878,65 @@
     }
   }
 
-  async function startComwelAuth() {
+  // ── 고용·산재토탈 연속 인증 (1/2 홈택스 → 2/2 고용·산재토탈) ──────────
+  // 카톡·PASS 알림이 겹치지 않도록 홈택스 조회가 끝난 뒤에 고용·산재토탈 인증을 보낸다.
+  const COMWEL_POLL_INTERVAL = 7000;
+  const COMWEL_POLL_MAX = 4;
+  let comwelUi = { state: "idle", note: "", showCheck: false, showAuth: false };
+  let comwelPollTimer = null;
+  let comwelPollCount = 0;
+  let comwelAutoStarted = false;
+
+  function comwelChip(text, tone) {
+    const bg = tone === "done" ? "#dcfce7" : tone === "on" ? "#dbeafe" : "#f1f5f9";
+    const fg = tone === "done" ? "#15803d" : tone === "on" ? "#1d4ed8" : "#64748b";
+    return '<span style="display:inline-block;padding:3px 8px;border-radius:999px;font-size:11.5px;font-weight:700;background:' + bg + ";color:" + fg + ';">' + text + "</span>";
+  }
+
+  function comwelBoxInner() {
+    const st = comwelUi.state || "idle";
+    const step1 = (st === "hometax") ? comwelChip("1/2 홈택스 인증 중", "on") : comwelChip("1/2 홈택스 완료", "done");
+    let step2;
+    if (st === "authing") step2 = comwelChip("2/2 인증 알림 보내는 중", "on");
+    else if (st === "waiting") step2 = comwelChip("2/2 고용·산재토탈 승인 대기", "on");
+    else if (st === "done") step2 = comwelChip("2/2 근로자 내역 완료", "done");
+    else step2 = comwelChip("2/2 고용·산재토탈", "");
+    const hint =
+      st === "idle" ? "홈택스 인증이 끝나면 고용·산재토탈 간편인증을 자동으로 이어서 보냅니다."
+      : st === "authing" ? "고용·산재토탈 간편인증 알림을 보내는 중입니다."
+      : st === "waiting" ? "1/2 홈택스 완료 → 2/2 고용·산재토탈 인증 알림을 방금 보냈어요! 스마트폰에서 한 번 더 승인해 주세요."
+      : st === "done" ? "근로자 내역을 확인해 예상 환급 구간에 반영했습니다."
+      : "홈택스 인증 후 자동으로 이어집니다.";
+    return ''
+      + '<h4>📤 고용·산재토탈서비스 근로자 내역 (2단계)</h4>'
+      + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0 6px;">' + step1 + '<span style="font-size:11px;color:#94a3b8;">→</span>' + step2 + "</div>"
+      + '<p style="margin:2px 0 6px;">' + esc(hint) + "</p>"
+      + '<div id="comwelResult" style="font-size:12px;color:var(--muted);margin-bottom:6px;">' + (comwelUi.note || "") + "</div>"
+      + '<div id="comwelWait" class="' + (comwelUi.showCheck ? "" : "hidden") + '" style="margin-top:4px;">'
+      + '<button type="button" class="mini-btn ghost" id="comwelCheckBtn" onclick="checkComwelData()">승인 완료 · 근로자 내역 불러오기</button></div>'
+      + '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>'
+      + '<div style="font-size:11px;color:#94a3b8;margin-top:6px;">고용·산재토탈 조회에는 틸코 포인트가 추가로 사용됩니다(승인 확인 20P · 조회 2건 각 100P).</div>';
+  }
+
+  function setComwel(patch) {
+    comwelUi = Object.assign({}, comwelUi, patch || {});
+    const box = document.getElementById("comwelBox");
+    if (box) box.innerHTML = comwelBoxInner();
+  }
+
+  /** 홈택스 조회가 끝난 직후 1회만 자동으로 2단계 인증을 시작한다 */
+  function autoChainComwel() {
+    if (!liveSession || comwelAutoStarted || comwelSession) return;
+    comwelAutoStarted = true;
+    setComwel({ state: "authing", note: "", showAuth: false, showCheck: false });
+    setTimeout(function () { startComwelAuth(true); }, 1200);
+  }
+
+  async function startComwelAuth(auto) {
     if (!liveSession) return;
-    const btn = document.getElementById("comwelAuthBtn");
-    const out = document.getElementById("comwelResult");
-    btn.disabled = true;
-    btn.textContent = "간편인증 요청 중...";
+    clearTimeout(comwelPollTimer);
+    comwelPollCount = 0;
+    setComwel({ state: "authing", note: auto ? "홈택스 인증이 끝나 이어서 요청합니다…" : "", showAuth: false, showCheck: false });
     try {
       const res = await fetch("/api/comwel/auth", {
         method: "POST",
@@ -1882,15 +1951,41 @@
       });
       const data = await res.json();
       if (!data.ok || !data.auth) throw new Error(data.message || "고용·산재토탈 간편인증 요청에 실패했습니다.");
-      comwelSession = { ...liveSession, ...data.auth };
-      document.getElementById("comwelWait").classList.remove("hidden");
-      out.textContent = "요청 완료 · 스마트폰 알림을 확인해 주세요.";
+      comwelSession = Object.assign({}, liveSession, data.auth);
+      setComwel({ state: "waiting", note: "승인되면 자동으로 근로자 내역을 불러옵니다.", showAuth: false, showCheck: true });
+      scheduleComwelPoll(COMWEL_POLL_INTERVAL);
     } catch (e) {
-      out.textContent = e.message;
-    } finally {
-      btn.disabled = false;
-      btn.textContent = "고용·산재토탈 간편인증 다시 요청";
+      setComwel({ state: "idle", note: '<span style="color:#b91c1c;">' + esc(e.message) + "</span>", showAuth: true });
     }
+  }
+
+  function scheduleComwelPoll(ms) {
+    clearTimeout(comwelPollTimer);
+    comwelPollTimer = setTimeout(pollComwelStatus, ms);
+  }
+
+  async function pollComwelStatus() {
+    if (!comwelSession) return;
+    if (comwelPollCount >= COMWEL_POLL_MAX) {
+      setComwel({ state: "waiting", showCheck: true, showAuth: true, note: "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 아래 버튼을 눌러 주세요." });
+      return;
+    }
+    comwelPollCount += 1;
+    try {
+      const res = await fetch("/api/comwel/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(comwelSession)
+      });
+      const data = await res.json();
+      if (data.authenticated) {
+        setComwel({ state: "waiting", note: "승인 확인 완료 · 근로자 내역을 불러옵니다…", showCheck: false, showAuth: false });
+        await checkComwelData();
+        return;
+      }
+    } catch (_) {}
+    setComwel({ note: "스마트폰 승인을 기다리는 중… (" + comwelPollCount + "/" + COMWEL_POLL_MAX + ")" });
+    scheduleComwelPoll(COMWEL_POLL_INTERVAL);
   }
 
   function countWorkers(rows) {
@@ -1908,22 +2003,24 @@
 
   async function checkComwelData() {
     if (!comwelSession || !lastLiveData) return;
-    const btn = document.getElementById("comwelCheckBtn");
-    const out = document.getElementById("comwelResult");
-    btn.disabled = true;
-    btn.textContent = "근로자 내역 조회 중...";
+    clearTimeout(comwelPollTimer);
+    setComwel({ state: "waiting", note: "근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
     try {
       const sel = lastLiveData.selectedBiz || {};
+      const meta = (lastLiveData.bizSummary && lastLiveData.bizSummary.bizNo) || "";
+      const bizNo = String(sel.bizNo || meta || liveBizNoValue() || "").replace(/[^0-9]/g, "");
       const res = await fetch("/api/comwel/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...comwelSession, bizNo: sel.bizNo || "" })
+        body: JSON.stringify(Object.assign({}, comwelSession, { bizNo: bizNo }))
       });
       const data = await res.json();
       if (!data.ok || !data.authenticated) {
-        const detail = [data.workers && data.workers.message, data.payroll && data.payroll.message]
-          .filter(Boolean)
-          .join(" / ");
+        if (data.pending) {
+          setComwel({ state: "waiting", showCheck: true, showAuth: true, note: "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 다시 시도해 주세요." });
+          return;
+        }
+        const detail = [data.workers && data.workers.message, data.payroll && data.payroll.message].filter(Boolean).join(" / ");
         throw new Error((data.message || "고용·산재토탈 조회에 실패했습니다.") + (detail ? " (" + detail + ")" : ""));
       }
 
@@ -1935,33 +2032,37 @@
       }
 
       // 근로자 건수·보수총액 같은 상세 금액은 고객 화면에 표시하지 않는다.
-      out.innerHTML = workerCount > 0
-        ? `<div style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ${workerCount}명</div>
-           <div style="margin-top:2px;">예상 환급 구간에 반영했습니다.</div>`
-        : `<div style="color:var(--muted);">조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</div>`;
-      document.getElementById("comwelWait").classList.add("hidden");
+      comwelUi = Object.assign({}, comwelUi, {
+        state: "done",
+        showCheck: false,
+        showAuth: false,
+        note: workerCount > 0
+          ? '<span style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ' + workerCount + "명</span><div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
+          : '<span>조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</span>'
+      });
 
-      if (workerCount > 0) {
-        const d = lastLiveData.data || {};
-        const estRes = await fetch("/api/estimate", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ years: d.years || [], taxPaidTotal: d.taxPaidTotal || 0, employees: liveEmployees, youthEmployees: liveYouth, metro: liveMetro })
-        });
-        const estData = await estRes.json();
-        if (estData.ok) {
-          lastLiveData.estimation = estData.estimation;
-          const comwelMsg = out.innerHTML;
-          renderReport(lastLiveData);
-          const again = document.getElementById("comwelResult");
-          if (again) again.innerHTML = comwelMsg;
-        }
+      const d = lastLiveData.data || {};
+      const estRes = await fetch("/api/estimate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          years: d.years || [],
+          taxPaidTotal: d.taxPaidTotal || 0,
+          employees: liveEmployees,
+          youthEmployees: liveYouth,
+          metro: liveMetro,
+          cashSales: (d.cash && d.cash.sales) || 0
+        })
+      });
+      const estData = await estRes.json();
+      if (estData.ok) {
+        lastLiveData.estimation = estData.estimation;
+        renderReport(lastLiveData);   // comwel 박스는 comwelUi 상태로 다시 그려진다.
+      } else {
+        setComwel({});
       }
     } catch (e) {
-      out.textContent = e.message;
-    } finally {
-      const b = document.getElementById("comwelCheckBtn");
-      if (b) { b.disabled = false; b.textContent = "승인 완료 · 근로자 내역 불러오기"; }
+      setComwel({ state: "waiting", showCheck: true, showAuth: true, note: '<span style="color:#b91c1c;">' + esc(e.message) + "</span>" });
     }
   }
 
@@ -1973,8 +2074,9 @@
         document.getElementById("refCode").value = "주민번호: " + liveSession.juminFormatted;
       }
     }
-    if (bizName && bizName !== "(상호 미확인)") document.getElementById("bizName").value = bizName;
-    if (bizNo && bizNo !== "-") document.getElementById("bizNo").value = bizNo;
+    // 상호를 확인하지 못해 "사업자번호 000-00-00000" 으로 표시된 경우 상호 칸은 비워 둔다.
+    if (bizName && bizName !== "(상호 미확인)" && !/^사업자번호\s/.test(bizName)) document.getElementById("bizName").value = bizName;
+    if (bizNo && bizNo !== "-") document.getElementById("bizNo").value = fmtBizNo(bizNo);
     if (lastLiveDetail && lastLiveDetail.est_range) lastEstimateText = lastLiveDetail.est_range;
     document.getElementById("liveSection").classList.add("hidden");
     document.getElementById("progressWrap").classList.remove("hidden");
