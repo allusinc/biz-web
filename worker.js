@@ -1249,7 +1249,8 @@ export default {
             aesKey
           ))
         }));
-        const auth = normalizeAuth(result.ResultData || result.Result || null);
+        const rawAuth = result.ResultData || result.Result || null;
+        const auth = normalizeAuth(rawAuth) || (rawAuth && typeof rawAuth === "object" && rawAuth.Token ? { Token: rawAuth.Token, CxId: rawAuth.CxId, TxId: rawAuth.TxId, ReqTxId: rawAuth.ReqTxId } : null);
         return json({
           ok: result.Status === "OK" && Boolean(auth && auth.Token),
           status: result.Status,
