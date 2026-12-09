@@ -66,7 +66,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-09.3-biz";
+const WORKER_VERSION = "2026-12-09.4-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1128,23 +1128,41 @@ function isGenericTilkoError(res) {
   return false;
 }
 
+/** 틸코 내부 정보·API키·포인트 문구 마스킹 */
+function redactTilkoInternal(msg) {
+  if (!msg) return null;
+  return String(msg)
+    .replace(/([A-Za-z0-9_-]*API[-_ ]?KEY[^0-9A-Za-z]*)[0-9A-Za-z_-]{8,}/gi, "$1***")
+    .replace(/\b[0-9a-f]{24,}\b/gi, "***");
+}
+
+/** 고객 화면에 내보내도 되는 안전한 메시지인지 검증하고, 내부 오류/키 노출은 fallback으로 치환 */
+function safeCustomerMessage(msg, fallback = "일시적으로 조회를 진행할 수 없습니다. 잠시 후 다시 시도해 주세요.") {
+  const t = cleanMessage(msg);
+  if (!t) return fallback;
+  if (/(API[-_ ]?KEY|틸코|tilko|포인트|잔여|Token|CxId|TxId|ReqTxId|ErrorLog|Exception|Object reference|개체 참조|An error has occurred|HTTP 5\d\d|\b[0-9a-f]{16,}\b)/i.test(t)) {
+    return fallback;
+  }
+  return /[가-힣]/.test(t) ? t : fallback;
+}
+
 /** 틸코 응답 다이내믹 진단값 (고객 화면에는 내보내지 않는다) */
 function tilkoDiag(res) {
   if (!res) return null;
   return {
     status: res.Status || null,
     errorCode: res.ErrorCode ?? null,
-    message: cleanMessage(res.TargetMessage || res.Message) || null,
+    message: redactTilkoInternal(cleanMessage(res.TargetMessage || res.Message)) || null,
     targetCode: res.TargetCode || null,
-    errorLog: cleanMessage(res.ErrorLog) || null,
+    errorLog: redactTilkoInternal(cleanMessage(res.ErrorLog)) || null,
     http: res._http ?? null
   };
 }
 
-/** 틸코 오류 응답을 화면 문구로 */
+/** 틸코 오류 응답을 화면 문구로 (내부 키·원문 차단) */
 function tilkoErr(res) {
   if (!res) return null;
-  return cleanMessage(res.TargetMessage || res.Message) || (res.Status ? `상태 ${res.Status}` : null);
+  return safeCustomerMessage(res.TargetMessage || res.Message, "자료를 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1194,11 +1212,17 @@ export default {
           })
         );
         const auth = normalizeAuth(result.ResultData || result.Result || null);
+        const ok = result.Status === "OK" && Boolean(auth && auth.Token);
         return json({
-          ok: result.Status === "OK" && Boolean(auth && auth.Token),
+          ok,
           status: result.Status,
           errorCode: result.ErrorCode,
-          message: cleanMessage(result.TargetMessage || result.Message),
+          message: ok
+            ? "간편인증 요청을 보냈습니다."
+            : safeCustomerMessage(
+                result.TargetMessage || result.Message,
+                "간편인증 요청을 보내지 못했습니다. 잠시 후 다시 시도해 주세요."
+              ),
           auth
         });
       } catch (err) {
@@ -1326,9 +1350,10 @@ export default {
               authenticated: false,
               status: probe.res?.Status || null,
               errorCode: probe.res?.ErrorCode ?? null,
-              message:
-                cleanMessage(probe.res?.TargetMessage || probe.res?.Message) ||
-                "아직 홈택스 간편인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요.",
+              message: safeCustomerMessage(
+                probe.res?.TargetMessage || probe.res?.Message,
+                "아직 홈택스 간편인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요."
+              ),
               diagnostics: [
                 {
                   label: probe.job.label,
@@ -1428,11 +1453,17 @@ export default {
         }));
         const rawAuth = result.ResultData || result.Result || null;
         const auth = normalizeAuth(rawAuth) || (rawAuth && typeof rawAuth === "object" && rawAuth.Token ? { Token: rawAuth.Token, CxId: rawAuth.CxId, TxId: rawAuth.TxId, ReqTxId: rawAuth.ReqTxId } : null);
+        const ok = result.Status === "OK" && Boolean(auth && auth.Token);
         return json({
-          ok: result.Status === "OK" && Boolean(auth && auth.Token),
+          ok,
           status: result.Status,
           errorCode: result.ErrorCode,
-          message: cleanMessage(result.TargetMessage || result.Message),
+          message: ok
+            ? "고용·산재토탈 간편인증 요청을 보냈습니다."
+            : safeCustomerMessage(
+                result.TargetMessage || result.Message,
+                "고용·산재토탈 인증을 진행하지 못했습니다. 담당 세무사가 직접 확인합니다."
+              ),
           // 프론트는 이 값을 그대로 comwelSession 에 합쳐 /check · /status 로 넘긴다.
           auth: auth
             ? {

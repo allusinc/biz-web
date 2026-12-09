@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://biz-partners-web.frinion22.workers.dev/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-09.3" />
+  <meta name="build" content="2026-12-09.4" />
   <link rel="canonical" href="https://biz-partners-web.frinion22.workers.dev/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -2099,11 +2099,11 @@
   let comwelPollCount = 0;
   let comwelAutoStarted = false;
 
-  /** 고객 화면에 영문 오류·내부 코드가 그대로 노출되지 않도록 한글 안내로 바꾼다 */
+  /** 고객 화면에 영문 오류·내부 코드·API 키·포인트 문구가 절대 노출되지 않도록 한글 안내로 바꾼다 */
   function comwelKoMessage(msg, fallback) {
     const t = String(msg || "").trim();
     if (!t) return fallback;
-    if (/An error has occurred|HTTP 5\d\d|Exception|ErrorLog/i.test(t)) return fallback;
+    if (/(API[-_ ]?KEY|틸코|tilko|포인트|잔여|Token|CxId|TxId|ReqTxId|An error has occurred|HTTP 5\d\d|Exception|ErrorLog|\b[0-9a-f]{16,}\b)/i.test(t)) return fallback;
     return /[가-힣]/.test(t) ? t : fallback;
   }
 
