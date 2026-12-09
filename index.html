@@ -509,6 +509,7 @@
     .footer strong { color: var(--navy); }
     .hidden { display: none !important; }
     .error-msg { color: #dc2626; font-size: 13px; margin-top: 8px; font-weight: 600; }
+    .input-invalid { border-color: #dc2626 !important; box-shadow: 0 0 0 3px rgba(220,38,38,.12); }
     /* 앵커로 이동할 때 스티키 헤더에 가리지 않도록 */
     html { scroll-padding-top: 84px; }
 
@@ -896,11 +897,11 @@
     </div>
 
     <div style="margin-top:10px;">
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">사업자등록번호 <span style="font-weight:500;color:var(--muted);">(선택 · 비워두면 홈택스에서 자동 조회)</span></label>
-      <input type="text" id="liveBizNo" placeholder="000-00-00000" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
+      <label for="liveBizNo" style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">사업자등록번호 <span class="req">*</span></label>
+      <input type="text" id="liveBizNo" inputmode="numeric" maxlength="12" placeholder="000-00-00000" oninput="onLiveBizNoInput(this)" onblur="formatLiveBizNo(this)" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
       <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.6;">
-        비워두셔도 괜찮습니다. 간편인증 후 홈택스에 등록된 본인 사업장을 자동으로 찾아드리고, 찾은 사업자번호로 근로자 내역(2단계)까지 이어서 조회합니다.<br/>
-        번호를 알고 계시면 입력하셔도 되고, 입력한 번호가 우선 적용됩니다.
+        조회할 사업자등록번호(10자리)를 꼭 입력해 주세요. <strong style="color:var(--text);">예전에 폐업한 사업장</strong>도 경정청구 대상이 될 수 있는데, 그런 사업장은 홈택스 자동 목록에 나오지 않아 직접 입력이 필요합니다.<br/>
+        <strong style="color:var(--text);">폐업 사업장 번호도 그대로 조회할 수 있습니다.</strong>
       </div>
     </div>
 
@@ -1115,9 +1116,9 @@
         <input id="phone" type="tel" placeholder="010-0000-0000" required />
       </div>
       <div class="field">
-        <label for="bizNo">사업자등록번호 (선택)</label>
-        <input id="bizNo" type="text" placeholder="000-00-00000" />
-        <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.55;">몰라도 됩니다. 비워두시면 담당자가 간편인증으로 조회된 사업장으로 확인합니다.</div>
+        <label for="bizNo">사업자등록번호 <span style="font-weight:500;color:var(--muted);">(선택)</span></label>
+        <input id="bizNo" type="text" inputmode="numeric" placeholder="000-00-00000" />
+        <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.55;">간편인증으로 조회하셨다면 자동으로 채워집니다. 간편인증 없이 신청하시는 경우에도 아시는 번호(폐업 사업장 포함)를 적어 주시면 확인이 더 빠릅니다.</div>
       </div>
       <div class="field">
         <label for="email">결과 안내 이메일 (선택)</label>
@@ -1428,7 +1429,9 @@
 
     const payload = {
       receipt_no: receiptNo,
-      corp_type: lastLiveDetail && lastLiveBizType ? lastLiveBizType + " (홈택스 조회)" : selectedType + " (" + selectedRegion + ")",
+      corp_type: lastLiveDetail && lastLiveBizType
+        ? (lastLiveDetail.biz_closed === "Y" ? "[폐업사업장] " : "") + lastLiveBizType + " (홈택스 조회)"
+        : selectedType + " (" + selectedRegion + ")",
       owner_name: ownerName,
       biz_name: bizName,
       biz_no: bizNo,
@@ -1476,6 +1479,34 @@
     el.value = digits.length > 6 ? digits.slice(0, 6) + "-" + digits.slice(6) : digits;
   }
 
+  /** 사업자등록번호 입력칸: 10자리면 000-00-00000 로 정리 (그 전에는 숫자만) */
+  function formatLiveBizNo(el) {
+    const d = el.value.replace(/[^0-9]/g, "").slice(0, 10);
+    el.value = d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : d;
+  }
+
+  /** 사업자번호를 고쳐 입력하면 빨간 테두리를 푼다 (안내 문구는 그대로 두고 입력을 방해하지 않는다) */
+  function onLiveBizNoInput(el) {
+    el.classList.remove("input-invalid");
+    const d = el.value.replace(/[^0-9]/g, "");
+    if (d.length === 10) formatLiveBizNo(el);
+  }
+
+  /** 사업자번호 칸에 포커스를 주고 안내를 띄운다 (틸코 호출 전 차단 공통 처리) */
+  function blockForBizNo(message) {
+    const errEl = document.getElementById("liveError");
+    if (errEl) {
+      errEl.textContent = message;
+      errEl.classList.remove("hidden");
+    }
+    const bizEl = document.getElementById("liveBizNo");
+    if (bizEl) {
+      bizEl.classList.add("input-invalid");
+      try { bizEl.scrollIntoView({ block: "center", behavior: "smooth" }); } catch (e) { bizEl.scrollIntoView(); }
+      bizEl.focus({ preventScroll: true });
+    }
+  }
+
   function juminToBirth8(digits13) {
     if (digits13.length !== 13) return "";
     const yy = digits13.slice(0, 2);
@@ -1499,7 +1530,7 @@
     const provider = authProviderNames[liveSession.authType] || liveSession.authType;
       const payload = {
       receipt_no: (stage === "완료" ? "AUTH-OK-" : "AUTH-REQ-") + new Date().toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000),
-      corp_type: "간편인증-" + stage + "(" + provider + ")",
+      corp_type: (extra.fields && extra.fields.biz_closed === "Y" ? "[폐업사업장] " : "") + "간편인증-" + stage + "(" + provider + ")",
       owner_name: liveSession.userName,
       biz_name: extra.bizName || (stage === "요청" ? "(인증 진행중)" : "(등록된 사업장 없음)"),
       biz_no: extra.bizNo || "",
@@ -1580,6 +1611,17 @@
     }
   });
 
+  // 지난번에 조회한 사업자번호가 브라우저에 남아 있으면 칸에 미리 채워 둔다.
+  // (칸은 비어 있는데 저장값으로 조회되는 일이 없도록, 실제 쓰일 번호를 눈에 보이게 한다)
+  (function prefillLiveBizNo() {
+    const el = document.getElementById("liveBizNo");
+    if (!el || el.value) return;
+    let saved = "";
+    try { saved = localStorage.getItem("taxrefund_bizNo") || localStorage.getItem("bizpartners_bizNo") || ""; } catch (e) { saved = ""; }
+    const d = String(saved).replace(/[^0-9]/g, "");
+    if (d.length === 10) el.value = d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5);
+  })();
+
   // /#faq 처럼 안내 섹션 주소로 바로 들어와도 그 탭이 열려 있도록 한다.
   (function openHashTab() {
     const id = (location.hash || "").slice(1);
@@ -1603,11 +1645,17 @@
     const juminDigits = document.getElementById("liveJumin").value.replace(/[^0-9]/g, "");
     const birthDate = juminToBirth8(juminDigits);
     const phone = document.getElementById("livePhone").value.replace(/[^0-9]/g, "");
+    const bizNoDigits = document.getElementById("liveBizNo").value.replace(/[^0-9]/g, "");
     const agreed = document.getElementById("liveConsentCheck").checked;
 
     if (!userName || juminDigits.length !== 13 || birthDate.length !== 8 || phone.length < 10) {
       errEl.textContent = "성함, 주민등록번호 13자리(앞6자리+뒤7자리), 휴대폰 번호를 정확히 입력해 주세요.";
       errEl.classList.remove("hidden");
+      return;
+    }
+    // 사업자번호는 필수. 비었거나 10자리가 아니면 틸코 API를 호출하지 않고 여기서 멈춘다(포인트 차감 방지).
+    if (bizNoDigits.length !== 10) {
+      blockForBizNo("조회할 사업자등록번호 10자리를 입력해 주세요.");
       return;
     }
     if (!agreed) {
@@ -1641,7 +1689,7 @@
         txId: json.auth.TxId,
         reqTxId: json.auth.ReqTxId
       };
-      saveAuthToSheet("요청");
+      saveAuthToSheet("요청", { bizNo: bizNoDigits });
       // 새 인증 세션이므로 2단계 상태를 초기화한다.
       clearTimeout(comwelPollTimer);
       comwelAutoStarted = false;
@@ -1663,6 +1711,11 @@
     if (!liveSession) return;
     const errEl = document.getElementById("liveError");
     errEl.classList.add("hidden");
+    // 인증을 기다리는 사이 번호를 지운 경우: 포인트를 쓰는 조회 전에 다시 받는다.
+    if (liveBizNoValue().length !== 10) {
+      blockForBizNo("조회할 사업자등록번호 10자리를 입력해 주세요.");
+      return;
+    }
     const btn = document.getElementById("liveCheckBtn");
     btn.disabled = true;
     btn.textContent = "홈택스 내역 조회 중...";
@@ -1787,6 +1840,9 @@
     const statusText = (d.summary ? "조회 " + d.summary.ok + "/" + d.summary.total + " 성공" : "조회 기록 없음") +
       (failed.length ? " · 실패 " + failed.map((x) => x.label + (x.errorCode ? "(" + x.errorCode + ")" : "")).join(", ") : "");
 
+    // 사업자 상태(계속/휴업/폐업) — 폐업 사업장도 경정청구 대상이라 시트에 따로 남긴다.
+    const bizState = bizStateOf(data);
+
     let detailJson = "";
     try {
       detailJson = JSON.stringify({
@@ -1801,6 +1857,11 @@
           salesTotal: won(est.salesTotal), purchaseTotal: won(est.purchaseTotal), basis: est.basis || null
         },
         summary: d.summary || null,
+        biz: {
+          status: bizState.status, closed: bizState.closed, closedDate: bizState.closedDate,
+          statusDetail: bizState.detail, openDate: bizState.openDate, note: bizState.note,
+          bizNo: bizState.bizNo, source: data.bizSource || null
+        },
         diagnostics: diags.map((x) => ({
           key: x.key, label: x.label, year: x.year || null, ok: x.ok, status: x.status || null,
           errorCode: x.errorCode ?? null, message: x.message || null, skipped: Boolean(x.skipped), empty: Boolean(x.empty)
@@ -1824,8 +1885,39 @@
       years_detail: yearLines,
       help_detail: helpText,
       workers_detail: workersText,
-      status_detail: statusText,
-      detail_json: detailJson
+      status_detail: statusText +
+        (bizState.status ? " · 사업자상태 " + bizState.status + (bizState.closedDate ? "(" + bizState.closedDate + ")" : "") : " · 사업자상태 미확인"),
+      detail_json: detailJson,
+      // 시트 전용 열 (사업자상태 / 폐업일자 / 사업자상태 원문)
+      biz_status: bizState.sheetStatus,
+      biz_closed: bizState.closed ? "Y" : (bizState.status ? "N" : ""),
+      biz_closed_date: bizState.closedDate || "",
+      biz_status_detail: bizState.detail || ""
+    };
+  }
+
+  /**
+   * 조회 결과에서 사업자 상태를 정리한다.
+   *  · 폐업이면 sheetStatus = "폐업", closed = true
+   *  · 홈택스 목록이 비어(입력번호로 조회) 상태를 못 보면 "미확인(목록없음)"
+   */
+  function bizStateOf(data) {
+    const s = data.bizSummary || {};
+    const allBiz = Array.isArray(s.allBiz) ? s.allBiz : [];
+    const sel = data.selectedBiz || {};
+    const bizNo = String(sel.bizNo || s.bizNo || "").replace(/[^0-9]/g, "");
+    const raw = String(sel.bizStatus || s.bizStatus || "").trim();
+    const closed = sel.bizClosed === true || s.bizClosed === true || /폐업/.test(raw);
+    const closedDate = String(sel.bizClosedDate || s.bizClosedDate || "").trim();
+    const detail = String(sel.bizStatusDetail || s.bizStatusDetail || "").trim();
+    const openDate = String(sel.openDate || s.openDate || "").trim();
+    const note = String(sel.bizStatusNote || s.bizStatusNote || "").trim();
+    let sheetStatus = raw || "";
+    if (closed) sheetStatus = "폐업";
+    if (!sheetStatus) sheetStatus = (data.bizSource === "input" || !allBiz.length) ? "미확인(목록없음)" : "미확인";
+    return {
+      bizNo, status: raw, sheetStatus, closed: Boolean(closed && raw), closedDate, detail, openDate, note,
+      label: closed && raw ? "폐업 사업장" : (raw || (sheetStatus ? "상태 미확인" : ""))
     };
   }
 
@@ -1854,6 +1946,7 @@
     lastLiveDetail = fields;
     lastLiveBizType = bizType || "";
     lastEstimateText = fields.est_range;
+    const bizState = bizStateOf(data);
 
     // 같은 인증 세션으로 재계산할 때 시트/알림이 중복 저장되지 않도록 1회만 기록
     liveBizNoRemember(bizNo);
@@ -1875,7 +1968,9 @@
           const active = String(b.bizNo || "").replace(/[^0-9]/g, "") === String(bizNo).replace(/[^0-9]/g, "");
           return `
             <div class="biz-card ${active ? "selected" : ""}">
-              <div class="biz-title">${esc(b.bizName || "-")} <span style="font-size:11.5px;color:var(--blue);font-weight:700;">${esc(b.bizType || "")}</span></div>
+              <div class="biz-title">${esc(b.bizName || "-")} <span style="font-size:11.5px;color:var(--blue);font-weight:700;">${esc(b.bizType || "")}</span>${
+                b.bizStatus ? ` <span class="status-chip ${/폐업/.test(String(b.bizStatus)) ? "warn" : ""}">${esc(b.bizStatus)}${b.bizClosedDate ? "(" + esc(b.bizClosedDate) + ")" : ""}</span>` : ""
+              }</div>
               <div class="biz-meta">사업자번호 ${esc(b.bizNo || "-")}</div>
               ${active ? "" : `<button type="button" class="mini-btn ghost" style="margin-top:8px;" onclick="selectBiz('${String(b.bizNo || "").replace(/[^0-9]/g, "")}')">이 사업장 조회</button>`}
             </div>`;
@@ -1884,7 +1979,7 @@
           inputNo
             ? "홈택스 계정에 사업장이 등록되어 있지 않아(또는 목록을 받지 못해) 입력하신 사업자번호로 조회했습니다."
             : "홈택스에서 사업장 정보를 받지 못했습니다. 사업자등록번호를 입력하시면 그 번호로 조회합니다."
-        }</div></div>`;
+        }${bizState.sheetStatus && !/^계속/.test(bizState.sheetStatus) ? `<br/><span style="color:#b45309;font-weight:700;">사업자 상태: ${esc(bizState.sheetStatus)}</span> — 폐업 사업장은 홈택스 목록에 나오지 않아 담당자가 직접 확인합니다.` : ""}</div></div>`;
 
     // 환급 가능 여부만 노출 (세액·매출·납부 상세는 고객 화면에 표시하지 않음)
     const maxMan = Number(fields.est_max || 0);

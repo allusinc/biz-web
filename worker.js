@@ -61,7 +61,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-09.1-biz";
+const WORKER_VERSION = "2026-12-09.2-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -454,6 +454,119 @@ function pickCI(row, names) {
   return null;
 }
 
+/** 값이 {Code, Name} 처럼 객체로 와도 사람이 읽는 문자열로 만든다 (txprStatNm 등) */
+function textOf(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === "string" || typeof v === "number") {
+    const s = String(v).trim();
+    return s || null;
+  }
+  if (typeof v === "object") {
+    for (const k of ["Name", "name", "NM", "nm", "Value", "value", "Text", "text", "Code", "code", "Cd", "cd"]) {
+      const s = textOf(v[k]);
+      if (s) return s;
+    }
+  }
+  return null;
+}
+
+/** 날짜 문자열(2021-03-31 / 20210331 / 2021.03.31)을 YYYY-MM-DD 로 */
+function dateText(v) {
+  const s = textOf(v);
+  if (!s) return null;
+  const m = s.match(/(\d{4})\s*[-.\/]?\s*(\d{2})\s*[-.\/]?\s*(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+const BIZ_STATUS_KEYS = ["txprStatNm", "txprStat", "txprStatCd", "statusValue", "status", "bmanStatNm", "사업자상태", "사업상태"];
+const BIZ_CLOSE_DATE_KEYS = ["clsDt", "clsbzDt", "clsbzDtlDt", "clsDate", "clsDe", "endDt", "bizEndDt", "closeDt", "폐업일자", "폐업일"];
+const BIZ_OPEN_DATE_KEYS = ["txprDscmDt", "txprDscmDe", "bmanRgtDt", "openDt", "개업일자", "등록일자"];
+
+function firstByKey(b, names, parse) {
+  const lower = {};
+  for (const k of Object.keys(b || {})) lower[k.toLowerCase()] = k;
+  for (const n of names) {
+    const real = lower[String(n).toLowerCase()];
+    if (!real) continue;
+    const val = parse(b[real]);
+    if (val) return val;
+  }
+  return null;
+}
+
+function firstByPattern(b, re, parse) {
+  for (const [k, v] of Object.entries(b || {})) {
+    if (!re.test(k)) continue;
+    const val = parse(v);
+    if (val) return val;
+  }
+  return null;
+}
+
+/**
+ * 사업자 상태(계속/휴업/폐업)·폐업일·개업일 추출.
+ * 2026-12-09: txprStatNm 은 문자열이 아니라 {Code, Name} 객체로 오고, pickCI 가 객체를
+ * 걸러내 상태가 늘 비어 있었다. 폐업 사업장도 경정청구 대상이라 시트에 상태를 남긴다.
+ */
+function bizStatusFields(b) {
+  const empty = { bizStatus: null, bizStatusCode: null, bizStatusRaw: null, bizStatusDetail: null, bizClosed: null, bizClosedDate: null, openDate: null };
+  if (!b || typeof b !== "object") return empty;
+
+  let status = null;
+  let statusKey = null;
+  const lower = {};
+  for (const k of Object.keys(b)) lower[k.toLowerCase()] = k;
+  for (const n of BIZ_STATUS_KEYS) {
+    const real = lower[n.toLowerCase()];
+    if (!real) continue;
+    const s = textOf(b[real]);
+    if (!s) continue;
+    status = s;
+    statusKey = real;
+    break;
+  }
+  // 키 이름이 예상과 달라도 값에 계속/휴업/폐업이 들어 있으면 상태로 본다.
+  if (!status) {
+    for (const [k, v] of Object.entries(b)) {
+      const s = textOf(v);
+      if (s && s.length <= 20 && /(계속사업자|휴업자?|폐업자?)/.test(s)) {
+        status = s;
+        statusKey = k;
+        break;
+      }
+    }
+  }
+
+  const rawVal = statusKey ? b[statusKey] : null;
+  const codeVal = rawVal && typeof rawVal === "object"
+    ? textOf({ Code: rawVal.Code ?? rawVal.code ?? rawVal.Cd ?? rawVal.cd })
+    : null;
+  const closed = status ? /폐업/.test(status) : null;
+  const closedDate = closed
+    ? (firstByKey(b, BIZ_CLOSE_DATE_KEYS, dateText) || firstByPattern(b, /(cls|close|clsbz|enddt|endde)/i, dateText))
+    : null;
+  const openDate = firstByKey(b, BIZ_OPEN_DATE_KEYS, dateText) || firstByPattern(b, /(dscmdt|dscmde|opendt)/i, dateText);
+
+  // 필드 이름이 예상 밖이어도(예: cfbDt) 상태·폐업과 관련된 값을 원문으로 남겨 둔다.
+  const parts = [];
+  for (const [k, v] of Object.entries(b)) {
+    if (!/(stat|cls|close|end|dscm|cfb|open|rgt)/i.test(k)) continue;
+    const s = textOf(v);
+    if (!s || s.length > 40) continue;
+    parts.push(k + "=" + s);
+  }
+
+  return {
+    bizStatus: status || null,
+    bizStatusCode: codeVal || null,
+    bizStatusRaw: rawVal && typeof rawVal === "object" ? JSON.stringify(rawVal).slice(0, 200) : (rawVal ? String(rawVal).slice(0, 200) : null),
+    bizStatusDetail: parts.join(" / ").slice(0, 300) || null,
+    bizClosed: closed,
+    bizClosedDate: closedDate || null,
+    openDate: openDate || null
+  };
+}
+
 /**
  * 사업장(내 사업자등록정보) 응답 정리.
  * 2026-12-09: v1.0 응답은 v2.0 문서 표기(txprNm 등)와 키 이름/대소문자가 달라
@@ -475,12 +588,14 @@ function summarizeBiz(bizRes) {
         }
       }
       if (bizNo) bizNo = digits(bizNo) || bizNo;
+      const st = bizStatusFields(b);
       return {
         bizName: bizName || null,
         bizNo: bizNo || null,
         owner: pickCI(b, ["rprsTxprNm", "대표자명", "대표자"]),
-        bizType: pickCI(b, ["bmanClNm", "txprStatNm", "업태", "업종"]),
-        status: pickCI(b, ["statusValue", "txprStatNm"]),
+        bizType: pickCI(b, ["bmanClNm", "업태", "업종"]),
+        status: st.bizStatus || pickCI(b, ["statusValue"]),
+        ...st,
         addr: pickCI(b, ["roadAdr", "ldAdr", "roadBscAdr", "주소", "사업장주소"])
       };
     })
@@ -492,6 +607,12 @@ function summarizeBiz(bizRes) {
     bizNo: primary.bizNo || null,
     bizType: primary.bizType || null,
     addr: primary.addr || null,
+    bizStatus: primary.bizStatus || null,
+    bizStatusCode: primary.bizStatusCode || null,
+    bizStatusDetail: primary.bizStatusDetail || null,
+    bizClosed: primary.bizClosed ?? null,
+    bizClosedDate: primary.bizClosedDate || null,
+    openDate: primary.openDate || null,
     bizCount: mapped.length,
     rawCount: list.length,
     allBiz: mapped
@@ -506,6 +627,12 @@ function bizSummaryFromInput(bizNo, rawCount = 0) {
     bizNo: d || null,
     bizType: null,
     addr: null,
+    bizStatus: null,
+    bizClosed: null,
+    bizClosedDate: null,
+    // 홈택스 사업장 목록은 현재 사업장만 나온다. 폐업 사업장 번호를 직접 넣은 경우가 대부분이라
+    // "폐업"으로 단정하지 않고 미확인으로 남긴 뒤 시트에서 담당자가 확인한다.
+    bizStatusNote: "홈택스 사업장 목록에 없음(폐업 사업장은 목록에 나오지 않음) · 사업자 상태 미확인",
     bizCount: 0,
     rawCount,
     allBiz: [],
@@ -1013,7 +1140,8 @@ export default {
           biz_no_fallback: true,
           comwel_v2_spec: true,
           comwel_status_poll: true,
-          auto_chain: true
+          auto_chain: true,
+          biz_status: true
         }
       });
     }
@@ -1074,6 +1202,11 @@ export default {
             bizNo: body.bizMeta[0].bizNo || null,
             bizType: body.bizMeta[0].bizType || null,
             addr: body.bizMeta[0].addr || null,
+            bizStatus: body.bizMeta[0].bizStatus || null,
+            bizStatusCode: body.bizMeta[0].bizStatusCode || null,
+            bizClosed: body.bizMeta[0].bizClosed ?? null,
+            bizClosedDate: body.bizMeta[0].bizClosedDate || null,
+            openDate: body.bizMeta[0].openDate || null,
             bizCount: body.bizMeta.length,
             rawCount: body.bizMeta.length,
             allBiz: body.bizMeta
@@ -1136,7 +1269,21 @@ export default {
         }
         const selectedBiz =
           selected ||
-          (bizNo ? { bizNo, bizName: null, bizType: null, addr: null } : null);
+          (bizNo
+            ? {
+                bizNo,
+                bizName: null,
+                bizType: null,
+                addr: null,
+                bizStatus: bizSummary.bizStatus || null,
+                bizStatusCode: bizSummary.bizStatusCode || null,
+                bizStatusDetail: bizSummary.bizStatusDetail || null,
+                bizClosed: bizSummary.bizClosed ?? null,
+                bizClosedDate: bizSummary.bizClosedDate || null,
+                openDate: bizSummary.openDate || null,
+                bizStatusNote: bizSummary.bizStatusNote || null
+              }
+            : null);
 
         // 4) 인증 여부가 아직 확정되지 않았으면(logincheck/mybiz 가 500) 사업자번호가
         //    필요 없는 첫 호출(신고도움)로 확인하고, 그 결과를 재사용한다.
