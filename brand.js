@@ -14,6 +14,9 @@ window.PARTNER_BRAND = {
   brandMark: "도",
   brandEn: "DOUN TAX",
 
+  /* 공식 로고 이미지 경로. 비우면 글자 배지(brandMark)+브랜드명으로 표시된다. */
+  brandLogo: "/assets/doun-logo.png",
+
   /* 서비스명 */
   serviceName: "세금환급조회",
   serviceLabel: "세금환급조회 · 경정청구",
@@ -59,7 +62,36 @@ window.PARTNER_BRAND = {
     for (var i = 0; i < nodes.length; i++) nodes[i].setAttribute("href", value);
   }
 
+  /* 브랜드 로고: [data-logo] 이미지에 brandLogo 를 채우고, 로고가 있으면
+     글자 배지·브랜드명 텍스트를 CSS(html.has-brand-logo)로 감춘다.
+     다른 세무사로 바꿀 때는 brandLogo 값만 그 사무소 로고 경로로 바꾸면 된다. */
+  function applyLogo() {
+    var logos = document.querySelectorAll("[data-logo]");
+    var url = B.brandLogo ? String(B.brandLogo) : "";
+    var i;
+
+    if (!url) {
+      document.documentElement.classList.remove("has-brand-logo");
+      for (i = 0; i < logos.length; i++) logos[i].style.display = "none";
+      return;
+    }
+
+    document.documentElement.classList.add("has-brand-logo");
+    for (i = 0; i < logos.length; i++) {
+      var img = logos[i];
+      if (!img.tagName || img.tagName.toLowerCase() !== "img") continue;
+      img.setAttribute("alt", B.brandName);
+      img.setAttribute("src", url);
+      img.addEventListener("error", function () {
+        /* 로고를 못 불러오면 글자 배지로 되돌린다. */
+        document.documentElement.classList.remove("has-brand-logo");
+      });
+    }
+  }
+
   function apply() {
+    applyLogo();
+
     var title = B.pageTitle + " | " + B.brandName;
     var description = String(B.description || "").replace("{partner}", B.partnerFirm);
 
