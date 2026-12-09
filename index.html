@@ -509,10 +509,12 @@
     .footer strong { color: var(--navy); }
     .hidden { display: none !important; }
     .error-msg { color: #dc2626; font-size: 13px; margin-top: 8px; font-weight: 600; }
+    /* 앵커로 이동할 때 스티키 헤더에 가리지 않도록 */
+    html { scroll-padding-top: 84px; }
 
     .mode-tabs {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1fr 1fr;
       gap: 8px;
       background: var(--white);
       padding: 6px;
@@ -524,15 +526,34 @@
     .mode-tab {
       border: none;
       border-radius: 10px;
-      padding: 11px 10px;
+      padding: 11px 8px;
       font-family: inherit;
-      font-size: 13.5px;
+      font-size: 13px;
       font-weight: 700;
+      line-height: 1.3;
       cursor: pointer;
       background: transparent;
       color: var(--muted);
       transition: all 0.15s;
     }
+    .mode-tab .tab-short { display: none; }
+    @media (max-width: 560px) {
+      .mode-tabs { gap: 6px; }
+      .mode-tab { font-size: 11.5px; padding: 10px 4px; white-space: nowrap; }
+      .mode-tab .tab-full { display: none; }
+      .mode-tab .tab-short { display: inline; }
+    }
+    /* 아주 좀은 화면(320~380)에서는 넘치지 않게 두 줄까지 허용 */
+    @media (max-width: 380px) {
+      .mode-tabs { gap: 5px; padding: 5px; }
+      .mode-tab { font-size: 10.5px; padding: 9px 2px; white-space: normal; line-height: 1.25; }
+    }
+    /* 경정청구 안내 탭 */
+    main.container.wide { max-width: 920px; }
+    #guidePanel { padding-bottom: 40px; }
+    #guidePanel .lp { max-width: 920px; }
+    #guidePanel .lp.section-gap { margin-top: 40px; }
+    #guidePanel > .lp:first-child { margin-top: 30px; }
     .mode-tab.active {
       background: var(--navy);
       color: var(--white);
@@ -837,9 +858,10 @@
 </section>
 
 <main class="container" id="refund">
-  <div class="mode-tabs">
-    <button type="button" class="mode-tab active" id="tabLive" onclick="switchMode('live')">🔍 홈택스 간편인증 조회</button>
-    <button type="button" class="mode-tab" id="tabSim" onclick="switchMode('sim')">⚡ 1분 예상 시뮬레이터</button>
+  <div class="mode-tabs" id="refundTabs">
+    <button type="button" class="mode-tab active" id="tabLive" aria-label="홈택스 간편인증 조회" onclick="switchMode('live')"><span class="tab-full">🔍 홈택스 간편인증 조회</span><span class="tab-short">🔍 간편인증 조회</span></button>
+    <button type="button" class="mode-tab" id="tabSim" aria-label="1분 예상 시뮬레이터" onclick="switchMode('sim')"><span class="tab-full">⚡ 1분 예상 시뮬레이터</span><span class="tab-short">⚡ 1분 시뮬레이터</span></button>
+    <button type="button" class="mode-tab" id="tabGuide" aria-label="경정청구 안내" onclick="switchMode('guide')"><span class="tab-full">📖 경정청구 안내</span><span class="tab-short">📖 경정청구 안내</span></button>
   </div>
 
   <!-- LIVE HOMETAX SECTION -->
@@ -861,21 +883,25 @@
     <div class="form-grid" style="display:grid;gap:12px;">
       <div>
         <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">대표자 성함 <span class="req">*</span></label>
-        <input type="text" id="liveName" placeholder="예: 홍길동" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
+        <input type="text" id="liveName" placeholder="000" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
       </div>
       <div>
         <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">주민등록번호 (13자리) <span class="req">*</span></label>
-        <input type="text" id="liveJumin" maxlength="14" inputmode="numeric" placeholder="예: 820322-1234567" oninput="formatJumin(this)" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
+        <input type="text" id="liveJumin" maxlength="14" inputmode="numeric" placeholder="000000-0000000" oninput="formatJumin(this)" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
       </div>
       <div>
         <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">휴대폰 번호 <span class="req">*</span></label>
-        <input type="tel" id="livePhone" placeholder="01012345678" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
+        <input type="tel" id="livePhone" placeholder="01000000000" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
       </div>
     </div>
 
     <div style="margin-top:10px;">
-      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">사업자등록번호 <span style="font-weight:500;color:var(--muted);">(선택 · 사업장 자동조회가 안 될 때만)</span></label>
+      <label style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">사업자등록번호 <span style="font-weight:500;color:var(--muted);">(선택 · 비워두면 홈택스에서 자동 조회)</span></label>
       <input type="text" id="liveBizNo" placeholder="000-00-00000" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;" />
+      <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.6;">
+        비워두셔도 괜찮습니다. 간편인증 후 홈택스에 등록된 본인 사업장을 자동으로 찾아드리고, 찾은 사업자번호로 근로자 내역(2단계)까지 이어서 조회합니다.<br/>
+        번호를 알고 계시면 입력하셔도 되고, 입력한 번호가 우선 적용됩니다.
+      </div>
     </div>
 
     <label class="consent-box" style="margin:14px 0 6px;">
@@ -1078,11 +1104,11 @@
     <form id="refundForm" onsubmit="handleSubmit(event)">
       <div class="field">
         <label for="ownerName">대표자 성함 <span class="req">*</span></label>
-        <input id="ownerName" type="text" placeholder="예: 홍길동" required />
+        <input id="ownerName" type="text" placeholder="000" required />
       </div>
       <div class="field">
         <label for="bizName">상호 / 병원명 <span class="req">*</span></label>
-        <input id="bizName" type="text" placeholder="예: 성복의원 / 주식회사" required />
+        <input id="bizName" type="text" placeholder="000" required />
       </div>
       <div class="field">
         <label for="phone">연락처 (휴대폰) <span class="req">*</span></label>
@@ -1091,10 +1117,11 @@
       <div class="field">
         <label for="bizNo">사업자등록번호 (선택)</label>
         <input id="bizNo" type="text" placeholder="000-00-00000" />
+        <div style="font-size:12px;color:var(--muted);margin-top:5px;line-height:1.55;">몰라도 됩니다. 비워두시면 담당자가 간편인증으로 조회된 사업장으로 확인합니다.</div>
       </div>
       <div class="field">
         <label for="email">결과 안내 이메일 (선택)</label>
-        <input id="email" type="email" placeholder="example@email.com" />
+        <input id="email" type="email" placeholder="000@000.com" />
       </div>
       <div class="field">
         <label for="industry">업종</label>
@@ -1108,7 +1135,7 @@
       </div>
       <div class="field">
         <label for="refCode">담당자 또는 추천 코드 (선택)</label>
-        <input id="refCode" type="text" placeholder="안내받으신 담당자명 또는 코드" />
+        <input id="refCode" type="text" placeholder="000 (담당자명 또는 코드)" />
       </div>
 
       <label class="consent-box">
@@ -1144,6 +1171,8 @@
   </section>
 </main>
 
+<!-- 경정청구 안내 탭 (세 번째 탭에서만 보인다) -->
+<div id="guidePanel" class="hidden">
   <!-- 경정청구 안내 -->
   <section class="lp section-gap" id="guide">
     <p class="lp-eyebrow">Tax refund claim</p>
@@ -1223,7 +1252,7 @@
   </section>
 
   <!-- 상담 문의 -->
-  <section class="lp" id="contact">
+  <section class="lp section-gap" id="contact">
     <div class="contact-band">
       <h2>환급 가능 금액부터 확인해 보세요</h2>
       <p>조회와 정밀 검토는 무료입니다. 전화로 문의하셔도 됩니다.</p>
@@ -1234,6 +1263,8 @@
       <div class="hero-cta" style="margin-top:22px;"><a class="hero-btn primary" href="#refund">예상 환급액 조회하기</a></div>
     </div>
   </section>
+</div>
+
 <footer class="footer">
   <div class="footer-inner">
     <div class="footer-brand">
@@ -1489,24 +1520,74 @@
     } catch (_) {}
   }
 
+  function scrollToAnchor(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    // 상단 메뉴(스티키 헤더)에 가리지 않도록 헤더 높이만큼 띄운다.
+    const header = document.querySelector(".topbar");
+    const offset = (header ? header.getBoundingClientRect().height : 0) + 12;
+    const y = el.getBoundingClientRect().top + window.pageYOffset - offset;
+    window.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
+  }
+
   function switchMode(mode) {
     const isLive = mode === "live";
-    document.getElementById("tabLive").classList.toggle("active", isLive);
-    document.getElementById("tabSim").classList.toggle("active", !isLive);
+    const isSim = mode === "sim";
+    const isGuide = mode === "guide";
+    const tabLive = document.getElementById("tabLive");
+    const tabSim = document.getElementById("tabSim");
+    const tabGuide = document.getElementById("tabGuide");
+    if (tabLive) tabLive.classList.toggle("active", isLive);
+    if (tabSim) tabSim.classList.toggle("active", isSim);
+    if (tabGuide) tabGuide.classList.toggle("active", isGuide);
     document.getElementById("liveSection").classList.toggle("hidden", !isLive);
-    document.getElementById("progressWrap").classList.toggle("hidden", isLive);
-    if (isLive) {
-      ["step1","step2","step3","step4","stepDone"].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) el.classList.add("hidden");
-      });
-    } else {
-      // 시뮬레이터 신청에 앞서 조회한 상세 내역이 섮이지 않도록 비운다.
+    const guidePanel = document.getElementById("guidePanel");
+    if (guidePanel) guidePanel.classList.toggle("hidden", !isGuide);
+    const mainEl = document.getElementById("refund");
+    if (mainEl) mainEl.classList.toggle("wide", isGuide);
+
+    if (isSim) {
+      // 시뮬레이터 신청에 앞서 조회한 상세 내역이 섞이지 않도록 비운다.
       lastLiveDetail = null;
       lastLiveBizType = "";
       goStep(1);
+      return;
     }
+
+    document.getElementById("progressWrap").classList.add("hidden");
+    ["step1","step2","step3","step4","stepDone"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) el.classList.add("hidden");
+    });
+    scrollToAnchor("refund");
   }
+
+  // 상단 메뉴·안내 버튼 → 알맞은 탭을 열고 그 위치로 이동한다.
+  document.addEventListener("click", function (e) {
+    const a = e.target && e.target.closest ? e.target.closest('a[href^="#"]') : null;
+    if (!a) return;
+    const id = (a.getAttribute("href") || "").slice(1);
+    if (!id) return;
+    if (id === "refund") {
+      e.preventDefault();
+      switchMode("live");
+      return;
+    }
+    if (["guide", "process", "faq", "contact"].includes(id)) {
+      e.preventDefault();
+      switchMode("guide");
+      requestAnimationFrame(function () { scrollToAnchor(id); });
+    }
+  });
+
+  // /#faq 처럼 안내 섹션 주소로 바로 들어와도 그 탭이 열려 있도록 한다.
+  (function openHashTab() {
+    const id = (location.hash || "").slice(1);
+    if (["guide", "process", "faq", "contact"].includes(id)) {
+      switchMode("guide");
+      requestAnimationFrame(function () { scrollToAnchor(id); });
+    }
+  })();
 
   function selectAuthType(btn) {
     document.querySelectorAll(".auth-chip").forEach(b => b.classList.remove("selected"));
@@ -1626,6 +1707,13 @@
     let v = (el && el.value ? el.value : "").replace(/[^0-9]/g, "");
     if (!v) v = ((localStorage.getItem("taxrefund_bizNo") || localStorage.getItem("bizpartners_bizNo")) || "").replace(/[^0-9]/g, "");
     return v;
+  }
+
+  /** 홈택스 조회 결과에서 확인된 사업자번호 (선택 사업장 → 조회 결과 → 입력값 순) */
+  function liveReportBizNo() {
+    const sel = (lastLiveData && lastLiveData.selectedBiz) || {};
+    const meta = (lastLiveData && lastLiveData.bizSummary && lastLiveData.bizSummary.bizNo) || "";
+    return String(sel.bizNo || meta || liveBizNoValue() || "").replace(/[^0-9]/g, "");
   }
 
   function liveBizNoRemember(bizNo) {
@@ -1794,7 +1882,7 @@
       : `<div class="biz-card"><div class="biz-title">${esc(bizName)}</div><div class="biz-meta">${
           inputNo
             ? "홈택스 계정에 사업장이 등록되어 있지 않아(또는 목록을 받지 못해) 입력하신 사업자번호로 조회했습니다."
-            : "사업자등록번호를 입력하면 그 번호로 조회합니다."
+            : "홈택스에서 사업장 정보를 받지 못했습니다. 사업자등록번호를 입력하시면 그 번호로 조회합니다."
         }</div></div>`;
 
     // 환급 가능 여부만 노출 (세액·매출·납부 상세는 고객 화면에 표시하지 않음)
@@ -1956,6 +2044,16 @@
   function autoChainComwel() {
     if (!liveSession || comwelAutoStarted || comwelSession) return;
     comwelAutoStarted = true;
+    // 사업자번호를 확인하지 못하면 2단계 인증 알림을 보내지 않고 부드럽게 안내만 남긴다.
+    if (!liveReportBizNo()) {
+      setComwel({
+        state: "idle",
+        showAuth: false,
+        showCheck: false,
+        note: "<span>홈택스에서 사업자번호를 확인하지 못해 근로자 내역(2단계)은 자동 조회하지 않았습니다. 담당 세무사가 직접 확인합니다.</span>"
+      });
+      return;
+    }
     setComwel({ state: "authing", note: "", showAuth: false, showCheck: false });
     setTimeout(function () { startComwelAuth(true); }, 1200);
   }
@@ -2034,9 +2132,16 @@
     clearTimeout(comwelPollTimer);
     setComwel({ state: "waiting", note: "근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
     try {
-      const sel = lastLiveData.selectedBiz || {};
-      const meta = (lastLiveData.bizSummary && lastLiveData.bizSummary.bizNo) || "";
-      const bizNo = String(sel.bizNo || meta || liveBizNoValue() || "").replace(/[^0-9]/g, "");
+      const bizNo = liveReportBizNo();
+      if (!bizNo) {
+        setComwel({
+          state: "idle",
+          showCheck: false,
+          showAuth: false,
+          note: "<span>사업자등록번호를 확인하지 못해 근로자 내역(2단계)은 조회하지 않았습니다. 담당 세무사가 직접 확인합니다.</span>"
+        });
+        return;
+      }
       const res = await fetch("/api/comwel/check", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
