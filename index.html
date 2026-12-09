@@ -1520,14 +1520,14 @@
     } catch (_) {}
   }
 
-  function scrollToAnchor(id) {
+  function scrollToAnchor(id, instant) {
     const el = document.getElementById(id);
     if (!el) return;
     // 상단 메뉴(스티키 헤더)에 가리지 않도록 헤더 높이만큼 띄운다.
     const header = document.querySelector(".topbar");
     const offset = (header ? header.getBoundingClientRect().height : 0) + 12;
     const y = el.getBoundingClientRect().top + window.pageYOffset - offset;
-    window.scrollTo({ top: Math.max(0, y), behavior: "smooth" });
+    window.scrollTo({ top: Math.max(0, y), behavior: instant ? "auto" : "smooth" });
   }
 
   function switchMode(mode) {
@@ -1585,7 +1585,8 @@
     const id = (location.hash || "").slice(1);
     if (["guide", "process", "faq", "contact"].includes(id)) {
       switchMode("guide");
-      requestAnimationFrame(function () { scrollToAnchor(id); });
+      // 탭이 열리며 레이아웃이 바뀌므로 한 박자 뒤에 정확한 위치로 이동한다.
+      setTimeout(function () { scrollToAnchor(id, true); }, 350);
     }
   })();
 
