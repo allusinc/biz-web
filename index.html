@@ -1686,7 +1686,7 @@
         summary: d.summary || null,
         diagnostics: diags.map((x) => ({
           key: x.key, label: x.label, year: x.year || null, ok: x.ok, status: x.status || null,
-          errorCode: x.errorCode ?? null, message: x.message || null, skipped: Boolean(x.skipped)
+          errorCode: x.errorCode ?? null, message: x.message || null, skipped: Boolean(x.skipped), empty: Boolean(x.empty)
         })),
         notes: d.notes || []
       });
