@@ -2099,6 +2099,14 @@
   let comwelPollCount = 0;
   let comwelAutoStarted = false;
 
+  /** 고객 화면에 영문 오류·내부 코드가 그대로 노출되지 않도록 한글 안내로 바꾼다 */
+  function comwelKoMessage(msg, fallback) {
+    const t = String(msg || "").trim();
+    if (!t) return fallback;
+    if (/An error has occurred|HTTP 5\d\d|Exception|ErrorLog/i.test(t)) return fallback;
+    return /[가-힣]/.test(t) ? t : fallback;
+  }
+
   function comwelChip(text, tone) {
     const bg = tone === "done" ? "#dcfce7" : tone === "on" ? "#dbeafe" : "#f1f5f9";
     const fg = tone === "done" ? "#15803d" : tone === "on" ? "#1d4ed8" : "#64748b";
@@ -2126,8 +2134,7 @@
       + '<div id="comwelResult" style="font-size:12px;color:var(--muted);margin-bottom:6px;">' + (comwelUi.note || "") + "</div>"
       + '<div id="comwelWait" class="' + (comwelUi.showCheck ? "" : "hidden") + '" style="margin-top:4px;">'
       + '<button type="button" class="mini-btn ghost" id="comwelCheckBtn" onclick="checkComwelData()">승인 완료 · 근로자 내역 불러오기</button></div>'
-      + '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>'
-      + '<div style="font-size:11px;color:#94a3b8;margin-top:6px;">고용·산재토탈 조회에는 틸코 포인트가 추가로 사용됩니다(승인 확인 20P · 조회 2건 각 100P).</div>';
+      + '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>';
   }
 
   function setComwel(patch) {
@@ -2172,12 +2179,14 @@
         })
       });
       const data = await res.json();
-      if (!data.ok || !data.auth) throw new Error(data.message || "고용·산재토탈 간편인증 요청에 실패했습니다.");
+      if (!data.ok || !data.auth) {
+        throw new Error(comwelKoMessage(data.message, "고용·산재토탈 간편인증 요청을 보내지 못했습니다. 잠시 후 다시 시도해 주세요."));
+      }
       comwelSession = Object.assign({}, liveSession, data.auth);
       setComwel({ state: "waiting", note: "승인되면 자동으로 근로자 내역을 불러옵니다.", showAuth: false, showCheck: true });
       scheduleComwelPoll(COMWEL_POLL_INTERVAL);
     } catch (e) {
-      setComwel({ state: "idle", note: '<span style="color:#b91c1c;">' + esc(e.message) + "</span>", showAuth: true });
+      setComwel({ state: "idle", note: '<span>' + esc(e.message) + "</span>", showAuth: true });
     }
   }
 
@@ -2249,8 +2258,14 @@
           setComwel({ state: "waiting", showCheck: true, showAuth: true, note: "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 다시 시도해 주세요." });
           return;
         }
-        const detail = [data.workers && data.workers.message, data.payroll && data.payroll.message].filter(Boolean).join(" / ");
-        throw new Error((data.message || "고용·산재토탈 조회에 실패했습니다.") + (detail ? " (" + detail + ")" : ""));
+        // 오류 원문(영문 메시지·틸코 코드)은 고객 화면에 내보내지 않는다.
+        setComwel({
+          state: "waiting",
+          showCheck: true,
+          showAuth: true,
+          note: "<span>근로자 내역을 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.</span>"
+        });
+        return;
       }
 
       const workers = data.workers || {};
@@ -2291,7 +2306,12 @@
         setComwel({});
       }
     } catch (e) {
-      setComwel({ state: "waiting", showCheck: true, showAuth: true, note: '<span style="color:#b91c1c;">' + esc(e.message) + "</span>" });
+      setComwel({
+        state: "waiting",
+        showCheck: true,
+        showAuth: true,
+        note: '<span>' + esc(comwelKoMessage(e && e.message, "근로자 내역을 불러오는 중 문제가 있었습니다. 담당 세무사가 직접 확인합니다.")) + "</span>"
+      });
     }
   }
 

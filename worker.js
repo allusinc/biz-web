@@ -46,6 +46,11 @@
  *    - 이 필수값이 빠지면 7701002(필수 입력 속성 값이 누락되었습니다) /
  *      8801026(예기치 않은 오류) 가 돌아온다. v1.0 평면 호출 + Year 파라미터가
  *      그 원인이었다.
+ *    - 문서는 Auth 객체의 모든 문자열 필드(Token·CxId·TxId·ReqTxId·플래그 포함)를
+ *      [암호화]로 표기한다. 평문으로 보내면 LoginCheck 가 사유 없이
+ *      HTTP 500 "An error has occurred." 만 돌려주고 포인트도 차감되지 않는다
+ *      (2026-12-09 17:32 틸코 포인트 로그: 고용산재 인증요청 100P만 있고 로그인 체크 0건).
+ *      → Auth 객체·데이터 필드를 전부 AES 암호화해서 보낸다.
  *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
@@ -61,7 +66,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-09.2-biz";
+const WORKER_VERSION = "2026-12-09.3-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1067,26 +1072,24 @@ function comwelFlags(body) {
   };
 }
 
-/** 데이터·로그인확인 API 공통 Auth 객체 */
+/** 데이터·로그인확인 API 공통 Auth 객체 (틸코 v2.0 문서: 모든 문자열 필드가 [암호화]) */
 async function comwelAuthObject(aesKey, body) {
   const { group, individual } = comwelFlags(body);
-  const auth = {
-    CxId: body.cxId,
-    PrivateAuthType: String(body.authType ?? "0"),
-    ReqTxId: body.reqTxId,
-    Token: body.token,
-    TxId: body.txId,
-    UserGroupFlag: group,
-    IndividualFlag: individual,
-    ...(await encryptFields(
-      {
-        IdentityNumber: digits(body.jumin || body.juminFormatted),
-        UserName: body.userName,
-        UserCellphoneNumber: digits(body.phone)
-      },
-      aesKey
-    ))
-  };
+  const auth = await encryptFields(
+    {
+      IdentityNumber: digits(body.jumin || body.juminFormatted),
+      PrivateAuthType: String(body.authType ?? "0"),
+      UserName: body.userName,
+      UserCellphoneNumber: digits(body.phone),
+      Token: body.token,
+      CxId: body.cxId,
+      TxId: body.txId,
+      ReqTxId: body.reqTxId,
+      UserGroupFlag: group,
+      IndividualFlag: individual
+    },
+    aesKey
+  );
   return { Auth: auth };
 }
 
@@ -1095,11 +1098,10 @@ async function comwelLoginCheck(apiKey, body) {
   return callTilko(apiKey, "/api/v2.0/KcomwelSimpleAuth/LoginCheck", (aesKey) => comwelAuthObject(aesKey, body));
 }
 
-/** 고용·산재토탈 데이터 호출 (path + 추가 필드) */
-async function comwelDataCall(apiKey, body, path, extraPlain = {}, extraEnc = {}) {
+/** 고용·산재토탈 데이터 호출 (path + 추가 필드, 추가 필드도 전부 암호화) */
+async function comwelDataCall(apiKey, body, path, extraEnc = {}) {
   return callTilko(apiKey, path, async (aesKey) => {
     const payload = await comwelAuthObject(aesKey, body);
-    Object.assign(payload.Auth, extraPlain);
     Object.assign(payload.Auth, await encryptFields(extraEnc, aesKey));
     return payload;
   });
@@ -1109,7 +1111,34 @@ async function comwelDataCall(apiKey, body, path, extraPlain = {}, extraEnc = {}
 function isAuthPending(res) {
   const msg = String((res && (res.Message || res.TargetMessage)) || "");
   if (res && (res.Result === false || res.Result === "false")) return true;
-  return /토큰 검증 실패|토큰이 유효하지|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패/.test(msg);
+  return /토큰 검증 실패|토큰이 유효하지|토큰 유효 시간 만료|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패/.test(msg);
+}
+
+/**
+ * 틸코가 사유를 주지 않고 실패하는 응답인지.
+ *  - 미승인 세션에서 logincheck 계열이 HTTP 500 "An error has occurred." 만 돌려주는 경우가 있다.
+ *  - 이때는 "승인 전"과 "진짜 오류"를 구분할 수 없으므로 확인 불가(대기)로 다룬다.
+ */
+function isGenericTilkoError(res) {
+  if (!res || res.Status === "OK") return false;
+  const msg = String(res.TargetMessage || res.Message || "").trim();
+  if (/^an error has occurred\.?$/i.test(msg)) return true;
+  if (/^HTTP 5\d\d$/i.test(msg)) return true;
+  if (!msg) return true;
+  return false;
+}
+
+/** 틸코 응답 다이내믹 진단값 (고객 화면에는 내보내지 않는다) */
+function tilkoDiag(res) {
+  if (!res) return null;
+  return {
+    status: res.Status || null,
+    errorCode: res.ErrorCode ?? null,
+    message: cleanMessage(res.TargetMessage || res.Message) || null,
+    targetCode: res.TargetCode || null,
+    errorLog: cleanMessage(res.ErrorLog) || null,
+    http: res._http ?? null
+  };
 }
 
 /** 틸코 오류 응답을 화면 문구로 */
@@ -1139,6 +1168,7 @@ export default {
           auth_probe_fallback: true,
           biz_no_fallback: true,
           comwel_v2_spec: true,
+          comwel_auth_encrypted: true,
           comwel_status_poll: true,
           auto_chain: true,
           biz_status: true
@@ -1429,13 +1459,18 @@ export default {
         const body = await request.json();
         const res = await comwelLoginCheck(env.TILKO_API_KEY, body);
         const approved = res.Status === "OK" && !(res.Result === false || res.Result === "false");
+        // 사유 없는 500("An error has occurred.")은 승인 전과 구분할 수 없으므로 대기로 본다.
+        const pending = !approved && (isAuthPending(res) || res.Status === "OK" || isGenericTilkoError(res));
         return json({
           ok: true,
           authenticated: Boolean(approved),
-          pending: !approved && (isAuthPending(res) || res.Status === "OK"),
+          pending,
           status: res.Status || null,
           errorCode: res.ErrorCode ?? null,
-          message: tilkoErr(res)
+          message: pending
+            ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다."
+            : "고용·산재토탈 인증 상태를 확인하지 못했습니다.",
+          diagnostics: tilkoDiag(res)
         });
       } catch (err) {
         return json({ ok: false, authenticated: false, message: err.message }, 500);
@@ -1458,41 +1493,44 @@ export default {
 
         // 로그인 대상 사업장의 주체 구분 (사업장=1, 대표자=1)
         const { group, individual } = comwelFlags(body);
-        const commonEnc = { BusinessNumber: bizNo }; // 사업자번호는 AES 암호화
+        // 틸코 v2.0 문서상 Auth 객체와 데이터 필드는 모두 AES 암호화 대상이다.
+        const commonEnc = { BusinessNumber: bizNo }; // 사업자번호
         const commonPlain = body.gwanriNo ? { GwanriNo: String(body.gwanriNo) } : {}; // 관리번호(법인만)
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
         const approved = login.Status === "OK" && !(login.Result === false || login.Result === "false");
         if (!approved) {
+          const pending = isAuthPending(login) || login.Status === "OK" || isGenericTilkoError(login);
           return json({
             ok: false,
             authenticated: false,
-            pending: isAuthPending(login) || login.Status === "OK",
+            pending,
             status: login.Status || null,
             errorCode: login.ErrorCode ?? null,
-            message:
-              tilkoErr(login) ||
-              "아직 고용·산재토탈 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 확인해 주세요."
+            message: pending
+              ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
+              : "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            diagnostics: tilkoDiag(login)
           });
         }
 
         // 2) 근로자 고용정보 현황 (100P)
         const worker = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok", {
-          UserGroupFlag: group,
-          IndividualFlag: individual,
+          ...commonEnc,
+          ...commonPlain,
           BoheomFg: "2", // 산재+고용 전체
-          GyStatusCd: "3", // 고용+종료+휴직 전체
-          ...commonPlain
-        }, commonEnc);
+          GyStatusCd: "3" // 고용+종료+휴직 전체
+        });
         const workerRows = findArray(worker) || [];
 
         // 3) 보수총액 신고내역 (100P) — BoheomYear(YYYY) 필수
         const boheomYear = digits(body.boheomYear) || String(new Date().getFullYear() - 1);
         const payroll = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList", {
-          BoheomYear: boheomYear,
-          ...commonPlain
-        }, commonEnc);
+          ...commonEnc,
+          ...commonPlain,
+          BoheomYear: boheomYear
+        });
         const payrollRows = findArray(payroll) || [];
 
         if (isAuthPending(worker) || isAuthPending(payroll)) {
@@ -1500,7 +1538,8 @@ export default {
             ok: false,
             authenticated: false,
             pending: true,
-            message: "아직 고용·산재토탈 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 확인해 주세요."
+            message: "아직 고용·산재토탈 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 확인해 주세요.",
+            diagnostics: { workers: tilkoDiag(worker), payroll: tilkoDiag(payroll) }
           });
         }
 
@@ -1514,15 +1553,14 @@ export default {
           return json({
             ok: false,
             authenticated: true,
-            message:
-              "고용·산재토탈 자료를 가져오지 못했습니다. (근로자 " +
-              (worker.ErrorCode || worker.Status || "-") +
-              " / 보수총액 " +
-              (payroll.ErrorCode || payroll.Status || "-") +
-              ") 문의: 틸코 고객센터 1670-2822",
+            message: "고용·산재토탈 근로자 내역을 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.",
             workers: { errorCode: worker.ErrorCode || null, message: tilkoErr(worker) },
             payroll: { errorCode: payroll.ErrorCode || null, message: tilkoErr(payroll) },
-            request: { userGroupFlag: group, individualFlag: individual, boheomYear, bizNo }
+            diagnostics: {
+              workers: tilkoDiag(worker),
+              payroll: tilkoDiag(payroll),
+              request: { userGroupFlag: group, individualFlag: individual, boheomYear, bizNo }
+            }
           });
         }
 
