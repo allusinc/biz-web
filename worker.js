@@ -1171,6 +1171,9 @@ export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return json({ ok: true });
     const url = new URL(request.url);
+    if (url.hostname === "check-tax.co.kr" && !url.pathname.startsWith("/api/") && (request.method === "GET" || request.method === "HEAD")) {
+      return Response.redirect("https://www.check-tax.co.kr" + url.pathname + url.search, 301);
+    }
 
     if (url.pathname === "/api/health") {
       return json({
