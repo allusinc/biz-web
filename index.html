@@ -1761,6 +1761,9 @@
         authType: liveAuthType,
         userName,
         juminFormatted: juminDigits.slice(0, 6) + "-" + juminDigits.slice(6),
+        // 서버가 종합소득세 납부서를 주민등록번호로 보완 조회할 때 쓴다(13자리, 하이픈 없이).
+        // liveSession 을 그대로 펼쳐 보내는 모든 API(/status·/check)에 자동으로 실린다.
+        identityNumber: juminDigits,
         birthDate,
         phone,
         token: json.auth.Token,
@@ -2663,6 +2666,22 @@
     scheduleComwelPoll(COMWEL_POLL_INTERVAL);
   }
 
+  /**
+   * 근로자 성명 자리에 사람 이름 대신 들어오는 분류명(일용·그밖의·기타근로자 등).
+   *  2단계 집계에서 이 명칭은 상시근로자 수에서 빼야 세액공제가 과장되지 않는다.
+   *  서버(worker.js)와 같은 규칙: 공백 제거 후 괄호·끝자리 숫자를 떼고 정확히 그 명칭인지 본다.
+   */
+  const EXCLUDED_WORKER_LABELS = ["일용근로자", "일용근로", "일용직", "일용", "그밖의근로자", "그밖의근로", "그밖의",
+    "기타근로자", "기타근로", "기타직", "단시간근로자", "단시간근로", "단시간", "아르바이트", "알바",
+    "임시근로자", "임시직", "비상시근로자", "비상근로자"];
+  function isExcludedWorkerName(name) {
+    let n = String(name == null ? "" : name).replace(/\s+/g, "");
+    if (!n) return false;
+    if (EXCLUDED_WORKER_LABELS.indexOf(n) >= 0) return true;
+    n = n.replace(/[\(（\[][^\)）\]]*[\)）\]]/g, "").replace(/[0-9]+$/, "");
+    return EXCLUDED_WORKER_LABELS.indexOf(n) >= 0;
+  }
+
   function countWorkers(rows) {
     if (!Array.isArray(rows) || !rows.length) return 0;
     const nameKey = (() => {
@@ -2672,8 +2691,10 @@
       return null;
     })();
     if (!nameKey) return rows.length;
-    const set = new Set(rows.map((r) => r[nameKey]).filter(Boolean));
-    return set.size || rows.length;
+    const names = rows.map((r) => r[nameKey]).filter(Boolean);
+    if (!names.length) return rows.length;   // 성명란을 읽지 못하면 행 수로 대신한다(예전 동작 유지)
+    const set = new Set(names.filter((v) => !isExcludedWorkerName(v)));
+    return set.size;
   }
 
   /**
@@ -2816,6 +2837,8 @@
       const workerCount = Number(data.employeeCount) > 0
         ? Number(data.employeeCount)
         : countWorkers(workers.rows || []);
+      // 일용·그밖의·기타근로자 같은 분류명은 사람 수에서 빠졌다 — 몇 건 뺐는지 참고로 보인다.
+      const excludedCount = Number(data.excludedEmployeeCount || workers.excludedCount || 0) || 0;
       // 근로자 이름·근무기간(입사~퇴사) — 서버가 만든 한 줄 요약을 시트·화면에 그대로 쓴다.
       liveWorkerNames = String(workers.summaryText || "").trim();
       // 2단계가 실제로 끝났다 — 0명이라도 "확인된 0명"으로 기록한다(미확인과 구분).
@@ -2839,11 +2862,16 @@
         note: workerCount > 0
           ? '<span style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ' + workerCount + "명" +
             (yoy.length ? " (보험년도 " + yoy.length + "개년)" : "") + "</span>" +
+            (excludedCount > 0
+              ? '<div style="margin-top:2px;font-size:12px;color:var(--muted);">일용·기타 명칭 ' + excludedCount + "건은 상시근로자 수에서 제외했습니다.</div>"
+              : "") +
             (liveWorkerNames
               ? '<div style="margin-top:4px;font-size:12px;color:var(--muted);line-height:1.6;word-break:keep-all;">' + esc(liveWorkerNames) + "</div>"
               : "") +
             "<div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
-          : '<span>조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</span>'
+          : (excludedCount > 0
+              ? '<span>일용·기타 명칭 ' + excludedCount + '건만 확인되어 상시근로자 0명으로 기록했습니다(담당 세무사 확인).</span>'
+              : '<span>조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</span>')
       });
 
       const d = lastLiveData.data || {};

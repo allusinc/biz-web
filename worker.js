@@ -204,7 +204,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.17-biz";
+const WORKER_VERSION = "2026-12-10.18-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -568,6 +568,21 @@ function classifyAuthRes(res) {
 }
 
 const digits = (v) => String(v || "").replace(/[^0-9]/g, "");
+
+/**
+ * 종합소득세 납부서 보완 조회에 쓸 주민등록번호(13자리).
+ *  프론트(liveSession)는 identityNumber·juminFormatted 두 이름으로 보내고, 예전 화면은 jumin 을 쓴다.
+ *  어느 이름으로 와도 13자리로 정규화해 돌려주고, 아니면 빈 문자열(사업자번호 10자리와 구분).
+ */
+function identityNumberOf(body) {
+  if (!body || typeof body !== "object") return "";
+  const candidates = [body.identityNumber, body.jumin, body.juminNumber, body.juminFormatted, body.residentNumber];
+  for (const c of candidates) {
+    const d = digits(c);
+    if (d.length === 13) return d;
+  }
+  return "";
+}
 
 /** 개인 인증 필드 (v1.0 은 최상위 평면, v2.0 LoginCheck 는 Auth 객체 안) */
 async function authPayload(body, aesKey) {
@@ -1623,6 +1638,16 @@ function isRetryable(res) {
 
 /** 실패 사유를 화면 문구로 정리 */
 function buildHometaxNotes(diagnostics, { nowYear }) {  const notes = [];
+  // 종합소득세 납부서 보완 조회(주민등록번호) 결과 — 어느 번호로 잡혔는지 남긴다.
+  const napbuDoc = diagnostics.find((d) => d.key === "napbuIncome");
+  const idr = napbuDoc && napbuDoc.identityRetry;
+  if (idr && idr.used) {
+    notes.push(
+      (idr.rows || 0) > 0
+        ? "종합소득세 납부서는 사업자등록번호 조회에서 0건이라 주민등록번호로 한 번 더 조회해 납부세액을 채웠습니다."
+        : "종합소득세 납부서는 사업자등록번호·주민등록번호 조회 모두에서 확인되지 않았습니다(담당 세무사 확인)."
+    );
+  }
   const hard = diagnostics.filter((d) => !d.ok && !d.optional && !d.skipped && !d.empty);
   const skipped = diagnostics.filter((d) => d.skipped && !/한도/.test(String(d.message || "")));
   const emptyData = diagnostics.filter((d) => d.empty);
@@ -1773,6 +1798,40 @@ async function collectHometax(session, body, bizNo, opts = {}) {
 
   const results = await runHometaxGroups(session, body, bizEnc, groups, prefetched);
 
+  /*
+   * 종합소득세 납부서 보완 조회 (2026-12-10.18)
+   *  · 개인사업자의 종합소득세 납부서는 사업자등록번호로 조회하면 0건이 흔하고,
+   *    주민등록번호(13자리)로는 잡힌다. 틸코 문서(UTERNAAZ110/JongHabSoDeugSe/NapBu)의
+   *    BusinessNumber 설명이 "사업자등록번호 또는 주민등록번호(10자리 또는 13자리)"이다.
+   *  · 그래서 사업자번호 조회가 **0건일 때만** 주민번호를 BusinessNumber(같은 AES 암호화)로 넣어
+   *    napbuIncome 을 한 번 더 조회한다. 1건이라도 나왔으면 부르지 않는다(중복·포인트 낭비 방지).
+   *  · 인증 실패·예산 초과로 이미 끝난 항목은 다시 부르지 않는다(같은 이유로 또 실패한다).
+   */
+  const napbuIncomeIdx = results.findIndex((r) => r && r.group && r.group.key === "napbuIncome");
+  let identityRetry = null;
+  if (napbuIncomeIdx >= 0) {
+    const first = results[napbuIncomeIdx];
+    const firstRows = Number(first.rows || 0);
+    const idNo = identityNumberOf(body);
+    const canRetry = firstRows === 0 && idNo && !first.authFail && !first.skipped && !(session && session.calls >= MAX_TILKO_CALLS);
+    if (canRetry) {
+      const retry = await runHometaxGroup(session, body, { BusinessNumber: idNo }, first.group);
+      identityRetry = {
+        used: true,
+        source: "identity",
+        businessNumberRows: firstRows,
+        rows: Number(retry.rows || 0),
+        ok: Boolean(retry.ok),
+        calls: retry.calls ?? null,
+        errorCode: retry.res?.ErrorCode ?? null,
+        message: cleanMessage(retry.res?.TargetMessage || retry.res?.Message) || null
+      };
+      // 주민번호로 납부서를 찾았으면 그 결과를 쓴다. 못 찾았으면 원래(0건) 결과를 두고 사유만 남긴다.
+      results[napbuIncomeIdx] = (retry.rows || 0) > 0 ? retry : first;
+      results[napbuIncomeIdx].identityRetry = identityRetry;
+    }
+  }
+
   const byKey = {};
   for (const r of results) byKey[r.group.key] = r;
   const resOf = (k) => byKey[k]?.res || null;
@@ -1904,6 +1963,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
       empty: Boolean(r.emptyLike),
       rows: r.rows ?? (findArray(r.res) || []).length,
       keys: r.sampleKeys || null,
+      identityRetry: r.identityRetry || null,
       shape: Boolean(r.ok) && (r.rows || 0) === 0 ? describeHometaxShape(r.res) : null
     };
   });
@@ -1931,6 +1991,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     },
     taxDocs,
     taxPaidTotal,
+    napbuIdentityRetry: identityRetry, // 종소세 납부서 주민번호 보완 조회 결과(내부 진단용)
     help,
     carryoverTax,
     payroll: {
@@ -2190,6 +2251,7 @@ function buildWorkerSummary(rowSets, ownerName) {
       const nm = textOf(m["geunroja_nm"]) || textOf(m["geunrojanm"]) || textOf(m["nm"]);
       if (!nm) continue;
       if (owner && nm.replace(/\s+/g, "") === owner) continue; // 대표자 본인 제외
+      if (isExcludedEmployeeName(nm)) continue; // “일용근로자” 같은 분류명은 근로자 목록에서도 뺀다
       const rg = textOf(m["geunroja_rgno"]) || textOf(m["geunrojar_gno"]) || textOf(m["rgno"]) || "";
       const key = nm + "|" + rg;
       const hire =
@@ -2230,9 +2292,48 @@ function workerSummaryText(list, limit = 20) {
 }
 
 /**
+ * 근로자 성명 자리에 사람 이름 대신 들어오는 비상시·임시직 명칭.
+ *  · 고용·산재 명세에는 “일용근로자”, “그밖의근로자”, “기타근로자” 같은 **분류명**이 성명란에
+ *    들어오는 경우가 있고, 이를 사람 수로 세면 통합고용세액공제 인원이 부푼다.
+ *    (일용·단시간 근로자는 상시근로자 수 산정에서 사실상 제외된다.)
+ *  · 공백을 지우고, “일용근로자(3명)”·“일용근로자1” 같은 꾸밈을 떼어낸 뒤 **정확히** 그 명칭인지 본다.
+ *    (김일용 같은 실제 이름을 잘못 빼지 않도록 부분 일치로 보지 않는다.)
+ */
+const EXCLUDED_EMPLOYEE_NAME_LABELS = new Set([
+  "일용근로자", "일용근로", "일용직", "일용",
+  "그밖의근로자", "그밖의근로", "그밖의",
+  "기타근로자", "기타근로", "기타직",
+  "단시간근로자", "단시간근로", "단시간",
+  "아르바이트", "알바",
+  "임시근로자", "임시직", "비상시근로자", "비상근로자"
+]);
+function isExcludedEmployeeName(name) {
+  let n = String(name == null ? "" : name).replace(/\s+/g, "");
+  if (!n) return false;
+  if (EXCLUDED_EMPLOYEE_NAME_LABELS.has(n)) return true;
+  // 괄호·대괄호 설명과 끝자리 숫자를 떼고 다시 본다(“일용근로자(3명)”, “일용근로자1”).
+  n = n.replace(/[\(（\[][^\)）\]]*[\)）\]]/g, "").replace(/[0-9]+$/, "");
+  return EXCLUDED_EMPLOYEE_NAME_LABELS.has(n);
+}
+
+/** 명세에서 제외한 비상시·임시직 명칭(참고용 — 세액공제 인원에는 넣지 않는다) */
+function countExcludedEmployeeNames(rowSets) {
+  const seen = new Set();
+  for (const rows of rowSets || []) {
+    for (const row of rows || []) {
+      const m = lowerMap(row);
+      const nm = textOf(m["geunroja_nm"]) || textOf(m["geunrojanm"]) || textOf(m["nm"]) || null;
+      if (nm && isExcludedEmployeeName(nm)) seen.add(nm.replace(/\s+/g, ""));
+    }
+  }
+  return seen.size;
+}
+
+/**
  * 근로자 목록(근로자고용정보 + 보수총액 명세)에서 사람을 세어 중복을 제거한다.
  *  - 이름(NM / GEUNROJA_NM) + 주민번호(RGNO / GEUNROJA_RGNO) 기준
  *  - 간편인증 성명과 같은 행(대표자 본인)은 근로자가 아니므로 뺀다.
+ *  - “일용근로자·그밖의근로자·기타근로자” 같은 분류명(사람 이름이 아님)도 뺀다 — 공제 과장 방지.
  *  - 5개년 보수총액 명세를 모두 넣으면 “5년 동안 이 사업장에 신고된 사람”이 된다.
  */
 function countDistinctEmployees(rowSets, ownerName) {
@@ -2244,6 +2345,7 @@ function countDistinctEmployees(rowSets, ownerName) {
       const nm = textOf(m["geunroja_nm"]) || textOf(m["geunrojanm"]) || textOf(m["nm"]) || null;
       if (!nm) continue;
       if (owner && nm.replace(/\s+/g, "") === owner) continue;
+      if (isExcludedEmployeeName(nm)) continue; // 일용·기타 등 분류명은 사람 수에서 뺀다
       const rg = textOf(m["geunroja_rgno"]) || textOf(m["rgno"]) || "";
       seen.add(nm + "|" + rg);
     }
@@ -2292,7 +2394,7 @@ async function comwelPayload(aesKey, body, extraPlain = {}, extraEnc = {}, extra
   const auth = {
     ...(await encryptFields(
       {
-        IdentityNumber: digits(body.jumin || body.juminFormatted),
+        IdentityNumber: identityNumberOf(body) || digits(body.jumin),
         UserName: body.userName,
         UserCellphoneNumber: digits(body.phone)
       },
@@ -2629,7 +2731,9 @@ export default {
           comwel_employee_distinct: true,   // 5년 합산 중복 제거 + 대표자 본인 제외
           comwel_check_skip_logincheck: true, // 2026-12-10.16: /check 의 skipLoginCheck — LoginCheck 중복 호출 제거
           hometax_help_prefetch: "always", // 2026-12-10.17: /status 의 help 를 사업장목록 성공 여부와 무관하게 재사용(100P 절약)
-          fetch_timeout_guard: true      // 2026-12-10.17: 프론트 fetch 타임아웃 — 「조회 중」 화면이 영구 정지하지 않게
+          fetch_timeout_guard: true,     // 2026-12-10.17: 프론트 fetch 타임아웃 — 「조회 중」 화면이 영구 정지하지 않게
+          napbu_identity_fallback: true, // 2026-12-10.18: 종소세 납부서가 사업자번호 0건이면 주민등록번호(13자리)로 1회 보완 조회
+          comwel_exclude_daily: true     // 2026-12-10.18: 일용·그밖의·기타근로자 등 분류명은 상시근로자 수에서 제외
         }
       });
     }
@@ -3030,7 +3134,7 @@ export default {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
-        const jumin = digits(body.jumin || body.juminFormatted);
+        const jumin = identityNumberOf(body) || digits(body.jumin);
         if (!body.userName || jumin.length !== 13 || !digits(body.phone)) {
           return json({
             ok: false,
@@ -3241,6 +3345,11 @@ export default {
           [workerRows, ...payrollYears.map((p) => p.rows)],
           body.userName
         );
+        // “일용근로자·그밖의근로자·기타근로자” 같은 분류명은 사람 수에서 뺀다(세액공제 과장 방지).
+        //  몇 가지 명칭을 뺐는지는 참고용으로만 내려 보낸다(고객 화면에는 “제외 n건”으로 표시).
+        const excludedEmployeeCount = countExcludedEmployeeNames(
+          [workerRows, ...payrollYears.map((p) => p.rows)]
+        );
 
         if (isAuthPending(worker) || isAuthPending(payroll)) {
           if (skipLoginCheck) {
@@ -3313,12 +3422,14 @@ export default {
           authenticated: true,
           staffName,
           employeeCount,
+          excludedEmployeeCount,
           employeeSummary,
           loginCheckSkipped: skipLoginCheck,
           workers: {
             rows: workerRows.slice(0, 300),
             count: workerRows.length,
             employeeCount,
+            excludedCount: excludedEmployeeCount,
             summary: employeeSummary,
             summaryText: workerSummaryText(employeeSummary),
             status: worker.Status || null,
