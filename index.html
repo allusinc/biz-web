@@ -1517,15 +1517,15 @@
 
   // ── 1단계 홈택스 승인 자동 확인 ──────────────────────────────────────
   // 사용자가 카톡·PASS에서 승인만 하면 조회가 저절로 시작된다("조회 버튼 또 누르기" 없앰).
-  // 홈택스 승인 확인(/api/hometax/status, v2.0 LoginCheck 1회 = 20P)은 매초 부르지 않는다:
-  //   · 인증 요청 후 8초 뒤 1회, 이후 9초 간격, 최대 8회까지 (전부 미승인이면 20P×8)
-  //   · 3번째 확인부터는 서버가 사업장목록(200P)으로 승인을 확정한다(놓치지 않게 하는 보험)
-  //   · 화면으로 돌아왔을 때(visibilitychange/pageshow/focus)는 마지막 확인 후 3초가 지났으면 1회 앞당김
+  // 확인(/api/hometax/status)은 v1.0 로그인체크(미승인이면 과금 없음)를 먼저 보고, 확정되지
+  // 않으면 신고도움(uternaat32, 100P) 1회로 승인을 확인한다. 그래서 확인은 몇 번만 부른다:
+  //   · 인증 요청 후 10초 뒤 1회, 이후 12초 간격, 최대 3회 (전부 미승인이면 100P×3 = 최대 300P)
+  //   · 화면 복귀(visibilitychange/pageshow/focus) 시 마지막 확인 후 3초가 지났으면 1회 더 (총 4회까지)
   //   · 수동 버튼을 눌렀거나 조회가 끝나면 즉시 중단
-  const HOMETAX_POLL_FIRST_MS = 8000;
-  const HOMETAX_POLL_INTERVAL = 9000;
-  const HOMETAX_POLL_MAX = 8;
-  const HOMETAX_DEEP_FROM = 3;          // 이 횟수째 확인부터 사업장목록으로 승인 확정
+  const HOMETAX_POLL_FIRST_MS = 10000;
+  const HOMETAX_POLL_INTERVAL = 12000;
+  const HOMETAX_POLL_MAX = 3;
+  const HOMETAX_RESUME_EXTRA = 1;       // 화면 복귀 시 허용하는 추가 확인 횟수
   const HOMETAX_RESUME_MIN_GAP_MS = 3000;
   const HOMETAX_RESUME_DEBOUNCE_MS = 400;
   const HOMETAX_CHECK_LABEL = "인증 완료 · 홈택스 내역 불러오기";
@@ -1539,7 +1539,7 @@
   let hometaxAutoStopped = false;    // 수동 시작·조회 완료·오류로 자동 확인 중단
   let hometaxCheckDone = false;      // 이번 인증 세션에서 조회가 이미 끝났는지
   let hometaxEpoch = 0;              // 인증 세션 세대 — 이전 세션의 늦은 응답을 버린다
-  let hometaxBizMeta = null;         // 승인 확인(deep)에서 받은 사업장목록 — /check 의 200P 를 아낀다
+  let hometaxHelpRes = null;         // 승인 확인에서 받은 신고도움 응답 — /check 가 다시 부르지 않게 한다
 
   function clearHometaxPollTimer() {
     if (hometaxPollTimer) clearTimeout(hometaxPollTimer);
@@ -1556,7 +1556,7 @@
     hometaxAutoStopped = false;
     hometaxCheckDone = false;
     hometaxStatusInFlight = false;
-    hometaxBizMeta = null;      // 새 인증 세션이므로 이전 사업장목록 캐시는 버린다
+    hometaxHelpRes = null;      // 새 인증 세션이므로 이전 신고도움 응답은 버린다
     hometaxRequestedAt = Date.now();
     const btn = document.getElementById("liveCheckBtn");
     if (btn) { btn.disabled = false; btn.textContent = HOMETAX_CHECK_LABEL; }
@@ -1574,7 +1574,7 @@
     if (!liveSession) return false;
     if (hometaxAutoStopped || hometaxAutoStarted) return false;
     if (hometaxCheckDone) return false;
-    if (hometaxPollCount >= HOMETAX_POLL_MAX) return false;
+    if (hometaxPollCount >= HOMETAX_POLL_MAX + HOMETAX_RESUME_EXTRA) return false;
     if (hometaxStatusInFlight || hometaxCheckRunning) return false;
     return true;
   }
@@ -1629,16 +1629,14 @@
         body: JSON.stringify({
           ...liveSession,
           bizNo: liveBizNoValue(),
-          staffCode: staffCodeValue(),
-          // 3번째 확인부터 서버가 사업장목록(200P)으로 승인을 확정한다.
-          deep: hometaxPollCount >= HOMETAX_DEEP_FROM
+          staffCode: staffCodeValue()
         })
       });
       const data = await res.json();
       if (epoch !== hometaxEpoch || !liveSession) return;
       approved = Boolean(data && data.authenticated);
-      if (approved && Array.isArray(data.bizMeta) && data.bizMeta.length) {
-        hometaxBizMeta = data.bizMeta;   // /check 가 사업장목록을 다시 부르지 않게(200P 절약)
+      if (approved && data.help && data.help.Status === "OK") {
+        hometaxHelpRes = data.help;      // /check 가 신고도움을 다시 부르지 않게(100P 절약)
       }
     } catch (_) {
     } finally {
@@ -1780,13 +1778,16 @@
           ...liveSession,
           bizNo: liveBizNoValue(),
           staffCode: staffCodeValue(),
-          // 승인 확인(deep)에서 사업장목록을 이미 받았으면 그대로 보낸다 — 200P 를 두 번 내지 않는다.
-          ...(hometaxBizMeta && hometaxBizMeta.length ? { skipBizList: true, bizMeta: hometaxBizMeta } : {})
+          // 승인 확인에서 신고도움 응답을 이미 받았으면 그대로 보낸다 — 100P 를 두 번 내지 않는다.
+          ...(hometaxHelpRes ? { helpRes: hometaxHelpRes } : {})
         })
       });
       const data = await res.json();
       if (!data.ok || !data.authenticated) {
-        throw new Error(data.message || "아직 인증이 완료되지 않았습니다.");
+        // 서버가 확인한 실제 코드(예: 8801009/OACX_TOKEN_ERROR)를 함께 보여 준다 — 원인 파악용.
+        const code = String(data.detail || "").trim();
+        const tail = /코드|구분/.test(code) ? " (" + code.slice(0, 90) + ")" : "";
+        throw new Error((data.message || "아직 인증이 완료되지 않았습니다.") + tail);
       }
 
       lastLiveData = data;
@@ -1806,6 +1807,8 @@
       } else {
         errEl.textContent = e.message;
         errEl.classList.remove("hidden");
+        // 수동 조회가 막히면 자동 확인은 이미 멈춘 상태다 — 남은 "확인 중" 문구를 사실대로 바꾼다.
+        setHometaxWaitHint("스마트폰에서 승인하셨다면 아래 버튼을 한 번 더 눌러 주세요.");
       }
     } finally {
       hometaxCheckRunning = false;

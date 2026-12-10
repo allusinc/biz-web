@@ -164,6 +164,21 @@
  *       → 승인 전 응답은 어떤 코드로 오더라도 '대기'로 두고(명시 만료·한글 거절 사유만 중단),
  *         detail 에 "코드·구분·사유"를 항상 담고, 확인을 멈출 때는 그 줄을 숨긴다.
  *
+ *  🚨 2026-12-10.15 긴급 복구 — `.14` 회귀
+ *    `.14` 는 1단계 승인 확인을 v2.0 `HometaxSimpleAuth/LoginCheck` 로 바꿨는데, 이 서버는
+ *    v1.0 `simpleauthrequest` 로 토큰을 발급한다. v2.0 LoginCheck 는 v1.0 토큰을 읽지 못해
+ *    **폰에서 승인을 마쳐도 영원히 8801009/OACX_TOKEN_ERROR** 를 돌려줬고, 그 결과 자동 조회는
+ *    물론 수동 '인증 완료 · 홈택스 내역 불러오기'까지 "아직 인증이 완료되지 않았습니다"로 막혔다
+ *    (2026-12-10 22:06 IMG_0175, 시트에 22:05 요청 이후 완료 행 없음).
+ *    실측(2026-12-10.15, 진짜 v1.0 토큰·미승인 상태로 확인):
+ *      · v1.0 logincheck → 네 모양 모두 HTTP 500 "An error has occurred."  (승인 판정에 못 씀)
+ *      · v1.0 uternaat32  → HTTP 200 · Status Error · 8801026 · 0행  (미승인은 OK 가 아니다)
+ *      · 승인된 세션의 uternaat32 → Status OK + 기장의무·경비율 (21:45 시트 기록)
+ *    → 1단계 확인은 전부 **v1.0** 로 되돌린다: 사업장목록 → logincheck → 신고도움(uternaat32).
+ *      수동 버튼은 어떤 확인이 실패해도 uternaat32(100P)까지만 확인하고 진행한다.
+ *    `.14` 에서 실제로 의미 있었던 것(승인 전 데이터 호출 금지 대신 uternaat32 로 확인,
+ *    2단계 판정 보수화·코드 노출)만 남긴다.
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -180,7 +195,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.14-biz";
+const WORKER_VERSION = "2026-12-10.15-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -1511,7 +1526,6 @@ async function sendHometaxAuthFamily(session, body, path, opts = {}) {
 }
 
 /** 홈택스 승인확인(로그인체크) — v2.0 이 정본(2026-12-10 실측, 아래 주석) */
-const HOMETAX_LOGINCHECK_V2 = "/api/v2.0/HometaxSimpleAuth/LoginCheck";
 const HOMETAX_LOGINCHECK_V1 = "/api/v1.0/hometaxsimpleauth/logincheck";
 
 /**
@@ -1531,41 +1545,45 @@ const HOMETAX_LOGINCHECK_V1 = "/api/v1.0/hometaxsimpleauth/logincheck";
  */
 async function hometaxLoginCheck(apiKey, body, sessionOverride) {
   const session = sessionOverride || await createTilkoSession(apiKey);
-  const send = async (path, shape) => {
-    const payload = shape === "object"
-      ? await authObjectPayload(session, body, {}, {}, { phoneFields: "number" })
-      : await flatAuthPayload(session, body, {}, {}, { phoneFields: "number" });
-    return sendTilko(session, path, payload);
+  return sendHometaxAuthFamily(session, body, HOMETAX_LOGINCHECK_V1);
+}
+
+/** 신고도움(uternaat32) 조회 job — 사업자번호가 필요 없어 승인 확인용으로도 쓴다 */
+function hometaxHelpJob(nowYear) {
+  return {
+    key: "help",
+    label: "종합소득세 신고도움",
+    path: "/api/v1.0/hometaxsimpleauth/uternaat32",
+    auth: "object",
+    noBiz: true,
+    plain: { Year: String(nowYear - 1) }
   };
-  const attempts = [];
-  let res = await send(HOMETAX_LOGINCHECK_V2, "object");
-  attempts.push({ shape: "v2:object", http: res?._http ?? null, status: res?.Status || null, errorCode: res?.ErrorCode ?? null, message: cleanMessage(res?.TargetMessage || res?.Message) || null });
-  // 규격이 통과하면(200 + Status) 더 볼 것 없이 그 응답을 쓴다.
-  if (res && res._http !== 500 && res.Status) return withAttempts(res, attempts);
-  // 500(사유 없는 규격 거부)이면 평면·v1.0 순으로 한 번씩만 더 본다.
-  for (const [path, shape] of [[HOMETAX_LOGINCHECK_V2, "flat"], [HOMETAX_LOGINCHECK_V1, "object"]]) {
-    const alt = await send(path, shape);
-    attempts.push({ shape: (path === HOMETAX_LOGINCHECK_V2 ? "v2:" : "v1:") + shape, http: alt?._http ?? null, status: alt?.Status || null, errorCode: alt?.ErrorCode ?? null, message: cleanMessage(alt?.TargetMessage || alt?.Message) || null });
-    if (alt && alt._http !== 500 && alt.Status) return withAttempts(alt, attempts);
-  }
-  return withAttempts(res, attempts);
 }
 
 /**
- * 사업장 목록 1회 호출 — 필드 모양 두 가지만(각 200P). 승인 판정의 최후 수단(deep)으로만 쓴다.
- * 승인 전이면 500(과금 없음), 승인 뒤면 OK(+목록)라서 "승인 여부"를 확실히 가른다.
+ * 사업자번호가 필요 없는 첫 호출(신고도움, 100P)로 인증 상태를 확인한다.
+ * 승인된 세션에서는 그 결과를 첫 배치에 그대로 재사용한다(100P 절약).
  */
-async function hometaxBizListOnce(apiKey, body) {
-  const session = await createTilkoSession(apiKey);
-  const out = [];
-  for (const phone of ["alias", "number"]) {
-    const payload = await authObjectPayload(session, body, {}, {}, { phoneFields: phone });
-    const res = await sendTilko(session, "/api/v1.0/hometaxsimpleauth/mybusinessregistrations2", payload);
-    out.push({ shape: "object:" + phone, http: res?._http ?? null, status: res?.Status || null, errorCode: res?.ErrorCode ?? null, message: cleanMessage(res?.TargetMessage || res?.Message) || null });
-    if (res && res.Status === "OK") return { res: withAttempts(res, out), attempts: out };
-  }
-  return { res: null, attempts: out };
+async function probeHometaxAuth(session, body, nowYear) {
+  return runSingleJob(session, body, {}, hometaxHelpJob(nowYear));
 }
+
+/**
+ * 신고도움 응답이 '승인된 세션'인지 판정한다.
+ * 승인 전에도 Status OK 와 빈(또는 의미 없는) 행이 올 수 있으므로, 응답에서 실제
+ * 신고도움 내용(기장의무·경비율·상호·사업자번호 등)이 확인될 때만 승인으로 본다.
+ */
+function helpApproved(res) {
+  if (!res || res.Status !== "OK") return false;
+  const help = summarizeIncomeTaxHelp(res, new Date().getFullYear());
+  if (!help) return false;
+  return Boolean(
+    help.bookingDuty || help.expenseRate || help.taxGuideType ||
+    help.bizName || help.bizNo || help.addr || help.closedDate || help.hasPdf
+  );
+}
+
+
 
 /** 응답에 시도 이력(진단용)을 붙인다 — 고객 화면에는 내보내지 않는다 */
 function withAttempts(res, attempts) {
@@ -1576,12 +1594,6 @@ function withAttempts(res, attempts) {
   return res;
 }
 
-/**
- * 사업자번호가 필요 없는 첫 호출(신고도움)로 인증 상태를 확인하던 함수.
- * ⚠ 2026-12-10 폐기: 승인되지 않은 세션에도 Status OK + 빈(또는 엉뚝한) 결과가 오기 때문에
- *    (가짜 토큰 프로브에서 help 가 OK·4행으로 돌아왔다) 승인 판정에 쓸 수 없다.
- *    승인 판정은 hometaxLoginCheck(v2.0 LoginCheck) 하나로 통일한다.
- */
 
 /** 메시지에서 HTML 태그·줄바꿈을 걷어내고 길이를 줄인다 */
 function cleanMessage(msg) {
@@ -2591,8 +2603,9 @@ export default {
           auto_chain: true,
           biz_status: true,
           hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
-          hometax_logincheck: "v2.0 Auth객체(신원 암호화·토큰 평문)", // 2026-12-10.14: v1.0 logincheck 는 늘 HTTP 500
-          hometax_status_deep: true,         // 2026-12-10.14: 4번째 확인부터 사업장목록(200P)으로 승인 확정
+          hometax_logincheck: "v1.0 Auth객체(신원 암호화·토큰 평문)", // 2026-12-10.15: v1.0 토큰은 v1.0 확인만 읽는다
+          hometax_status_probe: "v1.0 logincheck → uternaat32(100P, 승인 시 /check 재사용)", // 2026-12-10.15
+          hometax_check_probe: "v1.0 사업장목록 → logincheck → uternaat32", // 2026-12-10.15: 수동 버튼을 막지 않는다
           comwel_verdict_conservative: true, // 2026-12-10.14: 사유·만료가 아니면 끝내 멈추지 않음
           hometax_cellphone_alias: "alias>number>both", // 2026-12-10.11: 사업장목록 휴대폰 필드 순차 확인
           carryover_tax: true,              // 2026-12-10.13: 신고도움 응답에서 이월세액 있음/없음/확인필요
@@ -2603,7 +2616,7 @@ export default {
           hometax_no_date_api: ["utecrcb013", "utecrcb005", "uteetbda01"], // 기간·Year 를 받지 않는 4개(실으면 8801026)
           hometax_diag_line: true,          // 2026-12-10.11: 시트 비고에 API별 상태·행 수·키 한 줄
           staff_code_gate: STAFF_GATED_PATHS, // 2026-12-10.12: 담당자 코드가 필요한 엔드포인트 목록
-          hometax_status_poll: true,         // 2026-12-10.12: /api/hometax/status — logincheck 1회로 승인만 확인
+          hometax_status_poll: true,         // 2026-12-10.15: /api/hometax/status — v1.0 로 승인만 확인
           hometax_auto_check: true,          // 2026-12-10.12: 승인 확인 시 프론트가 조회를 자동 시작
           comwel_resume_on_visible: true,    // 2026-12-10.12: 백그라운드 복귀 시 즉시 1회 확인
           workers_summary: true,            // 2026-12-10.11: 근로자 이름·근무기간(입사~퇴사) 요약
@@ -2653,25 +2666,27 @@ export default {
     }
 
     /* ---------------- 홈택스 승인 확인 전용 (폴링용 경량) ---------------- */
-    // v2.0 LoginCheck 1회로 승인만 확인한다(20P). 승인되면 프론트가 곧바로 /check 로 조회를 시작한다.
-    //  · 승인됨   → { authenticated: true }
-    //  · 미승인   → { pending: true }  (토큰 검증 실패 · OACX_TOKEN_ERROR = 정상적인 '아직 승인 전')
-    //  · deep(4번째 확인부터) → 사업장 목록 1회(200P)로 승인 여부를 확정한다.
-    //    (v2.0 LoginCheck 가 v1.0 토큰을 못 읽는 경우에도 승인을 놓치지 않게 하는 보험.
-    //     승인 전에는 500·과금 없음, 승인 뒤에는 OK + 목록 → 목록을 그대로 /check 에 넘겨 200P 를 아낀다.)
+    // v1.0 계열만 쓴다. 인증 요청(/api/hometax/auth)이 v1.0 토큰을 발급하므로 확인도 v1.0 이어야 한다.
+    //  (2026-12-10.14 는 확인만 v2.0 LoginCheck 로 바꿔 v1.0 토큰을 못 읽었고, 승인을 마쳐도
+    //   자동 조회와 수동 버튼이 모두 "아직 인증이 완료되지 않았습니다"로 막혔다.)
+    //  · 승인됨  → { authenticated: true, help }  (help 는 /check 가 넘겨받아 100P 를 아낀다)
+    //  · 미승인  → { authenticated: false, pending: true }
+    //  · 1) 완료여부 확인(v1.0 logincheck, 20P) — 미승인이면 HTTP 500 이라 과금이 없다.
+    //  · 2) 그래도 확정되지 않으면 신고도움(uternaat32, 100P) 1회로 확인한다(승인 전에도 OK 가
+    //       올 수 있어 응답 내용까지 본다 — helpApproved).
     if (url.pathname === "/api/hometax/status" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
-        const checkRes = await hometaxLoginCheck(env.TILKO_API_KEY, body);
+        const session = await createTilkoSession(env.TILKO_API_KEY);
+        const checkRes = await hometaxLoginCheck(env.TILKO_API_KEY, body, session);
         const cls = classifyAuthRes(checkRes);
-        const msg = cleanMessage(checkRes?.TargetMessage || checkRes?.Message);
         const diagnostics = {
           status: checkRes?.Status || null,
           errorCode: checkRes?.ErrorCode ?? null,
           targetCode: checkRes?.TargetCode || null,
           http: checkRes?._http ?? null,
-          message: msg || null,
+          message: cleanMessage(checkRes?.TargetMessage || checkRes?.Message) || null,
           attempts: checkRes?._attempts || null
         };
         if (cls === "ok") {
@@ -2679,38 +2694,43 @@ export default {
             ok: true,
             authenticated: true,
             pending: false,
+            via: "logincheck",
             staffName,
             message: "홈택스 간편인증이 확인되었습니다.",
             diagnostics
           });
         }
-        // 4번째 확인부터는 사업장 목록(200P)으로 확정한다 — LoginCheck 가 계속 토큰 오류만 줄 때의 보험.
-        if (body.deep) {
-          const deep = await hometaxBizListOnce(env.TILKO_API_KEY, body);
-          if (deep.res && deep.res.Status === "OK") {
-            const summary = summarizeBiz(deep.res);
-            return json({
-              ok: true,
-              authenticated: true,
-              pending: false,
-              viaBizList: true,
-              bizMeta: summary.allBiz || [],
-              staffName,
-              message: "홈택스 간편인증이 확인되었습니다.",
-              diagnostics: { ...diagnostics, deep: deep.attempts }
-            });
-          }
-          diagnostics.deep = deep.attempts;
+        // 2) 신고도움으로 확정 — 승인 뒤에는 이 응답을 /check 첫 배치에 그대로 재사용한다.
+        const nowYear = new Date().getFullYear();
+        const probe = await probeHometaxAuth(session, body, nowYear);
+        const helpRes = probe.res || null;
+        diagnostics.help = {
+          status: helpRes?.Status || null,
+          http: helpRes?._http ?? null,
+          errorCode: helpRes?.ErrorCode ?? null,
+          rows: rowsOf(helpRes).length
+        };
+        if (helpApproved(helpRes)) {
+          return json({
+            ok: true,
+            authenticated: true,
+            pending: false,
+            via: "uternaat32",
+            help: helpRes,
+            staffName,
+            message: "홈택스 간편인증이 확인되었습니다.",
+            diagnostics
+          });
         }
         return json({
           ok: true,
           authenticated: false,
-          pending: cls === "pending" || cls === "unknown" || cls === "error",
+          pending: true,
           staffName,
-          status: checkRes?.Status || null,
-          errorCode: checkRes?.ErrorCode ?? null,
+          status: helpRes?.Status || checkRes?.Status || null,
+          errorCode: helpRes?.ErrorCode ?? checkRes?.ErrorCode ?? null,
           targetCode: checkRes?.TargetCode || null,
-          detail: hometaxDetailText(checkRes),
+          detail: hometaxDetailText(checkRes) || hometaxDetailText(helpRes),
           message: "아직 홈택스 간편인증 승인이 확인되지 않았습니다.",
           diagnostics
         });
@@ -2792,12 +2812,11 @@ export default {
           }
         }
 
-        // 2) 사업장 목록으로 판정이 안 되면 완료여부 확인 (v2.0 LoginCheck, 20P).
-        //    ⚠ v1.0 logincheck 는 이 계약에서 늘 HTTP 500 이라 승인 판정에 쓸 수 없다(2026-12-10 실측).
-        //    v2.0 은 미승인 세션에 8801009/OACX_TOKEN_ERROR 를 돌려주고, 승인되면 OK/Result true 다.
+        // 2) 사업장 목록으로 판정이 안 되면 완료여부 확인 (v1.0, 20P).
+        //    미승인 세션이면 HTTP 500 만 오고 사유가 없으므로 "확인 불가"로 남긴다.
         let loginDiag = null;
         if (authState === "unknown") {
-          const checkRes = await hometaxLoginCheck(env.TILKO_API_KEY, body);
+          const checkRes = await hometaxLoginCheck(env.TILKO_API_KEY, body, session);
           const cls = classifyAuthRes(checkRes);
           const msg = cleanMessage(checkRes.TargetMessage || checkRes.Message);
           loginDiag = {
@@ -2815,8 +2834,7 @@ export default {
           }
         }
 
-        // 미승인으로 확정되면 데이터 호출을 하지 않는다(승인 전 데이터 API 는 0원·빈 결과를
-        // 정상 응답처럼 돌려주므로, 확인 없이 부르면 '환급 0원'으로 잘못 보인다).
+        // 미승인으로 확정된 경우에만 데이터 호출을 하지 않는다.
         if (authState === "pending") {
           return json({
             ok: false,
@@ -2827,23 +2845,6 @@ export default {
             targetCode: loginDiag?.targetCode ?? null,
             detail: loginDiag ? diagDetailText(loginDiag) : authMessage,
             message: "아직 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요.",
-            diagnostics: loginDiag ? [loginDiag] : null
-          });
-        }
-        // 승인인지 아닌지 끝내 확인할 수 없을 때(틸코 LoginCheck 장애·규격 변경).
-        //  이전에는 사업자번호 없는 데이터 호출(신고도움)이 Status OK 면 승인으로 간주했는데,
-        //  승인되지 않은 세션에도 OK+빈 결과가 오기 때문에 그 판정은 틀렸다(2026-12-10 실측).
-        if (authState !== "ok") {
-          return json({
-            ok: false,
-            authenticated: false,
-            pending: true,
-            unverified: true,
-            status: loginDiag?.status ?? null,
-            errorCode: loginDiag?.errorCode ?? null,
-            targetCode: loginDiag?.targetCode ?? null,
-            detail: loginDiag ? diagDetailText(loginDiag) : null,
-            message: "인증 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
             diagnostics: loginDiag ? [loginDiag] : null
           });
         }
@@ -2882,9 +2883,42 @@ export default {
               }
             : null);
 
-        // 4) 승인은 확정됐다(여기까지 왔으면 authState === "ok").
-        //    사업자번호가 없으면 데이터 호출 없이 안내만 한다.
+        // 4) 인증 여부가 아직 확정되지 않았으면(logincheck·사업장목록이 500/오류) 사업자번호가
+        //    필요 없는 첫 호출(신고도움, 100P)로 확인하고 그 결과를 첫 배치에 재사용한다.
+        //    (2026-12-10.13 에서 이 경로로 1단계 조회가 정상 완료됐다 — 21:45 시트 기록 참조)
+        //    /api/hometax/status 가 이미 확인해 넘겨준 응답(body.helpRes)이 있으면 다시 부르지 않는다.
         let prefetched = {};
+        if (authState !== "ok") {
+          const nowYear = new Date().getFullYear();
+          if (body.helpRes && body.helpRes.Status === "OK") {
+            prefetched = { help: { res: body.helpRes, job: hometaxHelpJob(nowYear) } };
+            authState = "ok";
+          } else {
+            const probe = await probeHometaxAuth(session, body, nowYear);
+            if (probe.res?.Status !== "OK") {
+              return json({
+                ok: false,
+                authenticated: false,
+                pending: true,
+                status: probe.res?.Status || null,
+                errorCode: probe.res?.ErrorCode ?? null,
+                targetCode: probe.res?.TargetCode || null,
+                detail: hometaxDetailText(probe.res) || (loginDiag ? diagDetailText(loginDiag) : null),
+                message: "아직 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요.",
+                diagnostics: [{
+                  label: probe.job.label,
+                  path: probe.job.path,
+                  status: probe.res?.Status || null,
+                  errorCode: probe.res?.ErrorCode ?? null,
+                  message: cleanMessage(probe.res?.TargetMessage || probe.res?.Message),
+                  http: probe.res?._http ?? null
+                }]
+              });
+            }
+            prefetched = { help: probe };
+            authState = "ok";
+          }
+        }
 
         if (!bizNo) {
           return json({
