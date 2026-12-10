@@ -197,6 +197,17 @@
  *      notice("납부세액 미확인으로 보수적 최소 기준을 반영…")를 함께 내려 화면에 표시한다.
  *    납부세액이 확인된 경우(taxPaidTotal > 0)는 기존처럼 납부세액 상한(90%/100%)을 쓴다.
  *
+ *  ✅ 2026-12-10.20 — 결과를 "환급 가능 여부 + 대략적 금액 구간"으로
+ *    고객 화면에 `약 250만원 ~ 500만원` 같은 끝자리 숫자가 그대로 나오면 신뢰가 떨어지고
+ *    금액을 확정한 것처럼 보인다. → estimateRefund 가 계산한 min·max(만원)를 깔끔한 구간으로
+ *    묶어 estimation.refundPossible(boolean) · eligibilityLabel("환급 가능성 높음" 등) ·
+ *    bracketLabel("300~500만 원")을 함께 내려준다.
+ *    · 구간: ~100만 원 미만 = 추가 검토 필요 / 100~300 / 300~500 / 500~1,000 / 1,000~2,000 /
+ *      2,000만 원 이상
+ *    · 기본은 max 가 속한 구간 하나로 답한다(예: 250~500 → "300~500만 원").
+ *      단 min·max 가 두 구간 이상 벌어지면 아래 구간의 시작부터 넓혀 (예: 100~800 → "100~1,000만 원").
+ *    · min·max 원값은 그대로 두어 시트의 예상환급 최소·최대 열과 재계산(/api/estimate)에 쓴다.
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -213,7 +224,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.19-biz";
+const WORKER_VERSION = "2026-12-10.20-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -2141,6 +2152,88 @@ const UNVERIFIED_CAP = {
   hardMax: 500
 };
 
+/**
+ * 예상 환급액 구간(만원) — 고객에게 보여 줄 깔끔한 버킷.
+ *
+ * 왜 묶나: `약 250만원 ~ 500만원` 처럼 하한을 정밀하게 쓰면 "정확히 계산된 금액"으로 읽혀
+ * 나중에 다르면 신뢰를 잃는다. 환급액은 세무사 검토로 확정되는 추정값이므로
+ * 100·300·500·1,000·2,000만 원 경계의 굵은 구간으로만 보여 준다.
+ */
+const REFUND_BRACKETS = [
+  { upTo: 100, label: "추가 검토 필요" },
+  { upTo: 300, label: "100~300만 원" },
+  { upTo: 500, label: "300~500만 원" },
+  { upTo: 1000, label: "500~1,000만 원" },
+  { upTo: 2000, label: "1,000~2,000만 원" },
+  { upTo: Infinity, label: "2,000만 원 이상" }
+];
+
+/** 금액(만원) 하나가 속하는 구간 번호 (0 = 100만 원 미만 · 추가 검토 필요)
+ *  상한을 포함한다: 100 → 100~300, 500 → 300~500, 2,000 → 1,000~2,000.
+ *  (예상 환급이 딱 500만 원인데 "500~1,000만 원"으로 올려 읽히지 않게)
+ */
+function refundBracketIndex(man) {
+  const v = Math.max(0, Number(man) || 0);
+  if (v < REFUND_BRACKETS[0].upTo) return 0;
+  for (let i = 1; i < REFUND_BRACKETS.length; i++) {
+    if (v <= REFUND_BRACKETS[i].upTo) return i;
+  }
+  return REFUND_BRACKETS.length - 1;
+}
+
+/** 금액(만원) 하나의 구간 라벨 */
+function refundBracketLabel(man) {
+  return REFUND_BRACKETS[refundBracketIndex(man)].label;
+}
+
+/**
+ * 예상 환급 범위(만원) → 구간 라벨.  예) (250, 500) → "300~500만 원"
+ *  · max 가 100만 원 미만이면 금액을 말하지 않고 "추가 검토 필요".
+ *  · 기본은 max 가 속한 버킷 하나로 답한다(굵고 깔끔한 구간).
+ *  · min·max 가 **두 버킷 이상** 벌어지면 min 이 속한 버킷의 아래쪽 경계부터 넓혀 잡는다
+ *    (예: 100~800 → "100~1,000만 원"). 한 버킷 차이는 그냥 위 버킷으로 답해 문구를 단순하게 둔다.
+ */
+function formatRefundBracket(minMan, maxMan) {
+  const mx = Math.max(0, Number(maxMan) || 0);
+  const mn = Math.max(0, Number(minMan) || 0);
+  const hi = refundBracketIndex(mx);
+  if (hi === 0) return REFUND_BRACKETS[0].label;
+  const lo = refundBracketIndex(mn);
+  if (lo >= hi) return REFUND_BRACKETS[hi].label;
+  // 상단 구간(2,000만 원 이상)은 위가 열린 대신 아래가 곧 2,000만 원이므로
+  // min 이 더 아래 구간에서 시작하면 그 구간의 시작부터 "…만 원 이상"으로 내려 잡는다.
+  // (1,670~2,500 인데 "2,000만 원 이상"이라고 하면 1,670을 받은 사람에게 과장이 된다)
+  if (hi === REFUND_BRACKETS.length - 1) {
+    if (lo === 0) return REFUND_BRACKETS[hi].label; // 하한이 100만 원 미만이면 상단 구간 그대로
+    return REFUND_BRACKETS[lo].label.split("~")[0] + "만 원 이상";
+  }
+  if (lo === 0 || hi - lo < 2) return REFUND_BRACKETS[hi].label;
+  return REFUND_BRACKETS[lo].label.split("~")[0] + "~" + REFUND_BRACKETS[hi].label.split("~")[1];
+}
+
+/**
+ * "환급 가능 여부" 한 줄. 화면 맨 위에 굵게 보이는 문구다.
+ *  · max 100만 원 미만: 환급액을 말할 근거가 없다 → false + "세무사 정밀 검토 대상"
+ *    (조회 자료 자체가 없으면 "자료 부족 · 정밀 검토 필요")
+ *  · 300만 원 이상이고 보수적 상한이 아니면 → "환급 가능성 높음"
+ *  · 그 밖에 금액이 잡히면 → "환급 가능 · 세무사 정밀 검토"
+ */
+function refundEligibilityOf(minMan, maxMan, opts) {
+  const mx = Math.max(0, Number(maxMan) || 0);
+  const conservative = Boolean(opts && opts.conservative);
+  const noData = Boolean(opts && opts.noData);
+  if (mx < 100) {
+    return {
+      refundPossible: false,
+      eligibilityLabel: noData ? "자료 부족 · 정밀 검토 필요" : "세무사 정밀 검토 대상"
+    };
+  }
+  if (mx >= 300 && !conservative) {
+    return { refundPossible: true, eligibilityLabel: "환급 가능성 높음" };
+  }
+  return { refundPossible: true, eligibilityLabel: "환급 가능 · 세무사 정밀 검토" };
+}
+
 function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro, cashSales }) {
   const lines = [];
   let min = 0;
@@ -2154,6 +2247,7 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
 
   // 수집된 자료가 전혀 없으면 금액을 만들지 않는다.
   if (!(salesTotal > 0) && !(taxPaidTotal > 0) && !(employees > 0)) {
+    const eligNone = refundEligibilityOf(0, 0, { noData: true, conservative: false });
     return {
       min: 0,
       max: 0,
@@ -2162,6 +2256,9 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
       purchaseTotal,
       conservative: false,
       notice: "",
+      refundPossible: eligNone.refundPossible,
+      eligibilityLabel: eligNone.eligibilityLabel,
+      bracketLabel: formatRefundBracket(0, 0),
       basis: { employees: employees ?? null, youthEmployees: youthEmployees ?? null, taxPaidTotal, cashSales: Number(cashSales) || 0, metro: Boolean(metro) }
     };
   }
@@ -2233,6 +2330,7 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
     lines.push({ label: "규모 기반 참고 구간", min, max, note: "사업 규모만 반영한 참고값" });
   }
 
+  const elig = refundEligibilityOf(min, max, { conservative });
   return {
     min,
     max,
@@ -2241,6 +2339,10 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
     purchaseTotal,
     conservative,
     notice,
+    // 화면 요약용 (2026-12-10.20) — "환급 가능 여부 + 대략적 금액 구간"
+    refundPossible: elig.refundPossible,
+    eligibilityLabel: elig.eligibilityLabel,
+    bracketLabel: formatRefundBracket(min, max),
     basis: {
       employees: employees ?? null,
       youthEmployees: youthEmployees ?? null,
@@ -2795,7 +2897,10 @@ export default {
           hometax_help_prefetch: "always", // 2026-12-10.17: /status 의 help 를 사업장목록 성공 여부와 무관하게 재사용(100P 절약)
           fetch_timeout_guard: true,     // 2026-12-10.17: 프론트 fetch 타임아웃 — 「조회 중」 화면이 영구 정지하지 않게
           napbu_identity_fallback: true, // 2026-12-10.18: 종소세 납부서가 사업자번호 0건이면 주민등록번호(13자리)로 1회 보완 조회
-          comwel_exclude_daily: true     // 2026-12-10.18: 일용·그밖의·기타근로자 등 분류명은 상시근로자 수에서 제외
+          comwel_exclude_daily: true,    // 2026-12-10.18: 일용·그밖의·기타근로자 등 분류명은 상시근로자 수에서 제외
+          refund_bracket: true,          // 2026-12-10.20: 예상 환급액을 구간(100~300·300~500만 원 …)으로 표시
+          refund_eligibility: ["환급 가능성 높음", "환급 가능 · 세무사 정밀 검토", "세무사 정밀 검토 대상"], // estimation.eligibilityLabel
+          refund_bracket_edges: [100, 300, 500, 1000, 2000] // 만원 경계
         }
       });
     }

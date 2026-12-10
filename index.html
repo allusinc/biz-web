@@ -1073,8 +1073,10 @@
   <section class="card hidden" id="step3">
     <div class="result-box">
       <div class="result-tag" id="resTag">법인사업자 · 수도권 기준</div>
-      <div style="font-size:13px;color:#bfdbfe;margin-bottom:4px;">예상 환급 가능 금액</div>
-      <div class="result-amount" id="resRange">약 1,450만 ~ 2,500만 원</div>
+      <div style="font-size:13px;color:#bfdbfe;margin-bottom:2px;">환급 가능 여부</div>
+      <div id="resElig" style="font-size:21px;font-weight:800;letter-spacing:-0.02em;color:#4ade80;">환급 가능성 높음</div>
+      <div style="font-size:13px;color:#bfdbfe;margin-top:12px;margin-bottom:2px;">대략적인 예상 환급 구간</div>
+      <div class="result-amount" id="resRange">300~500만 원</div>
       <div class="result-sub" id="resHint">납부하신 세액 한도 내에서 최근 5년치 경정청구가 가능합니다.</div>
     </div>
 
@@ -1310,6 +1312,70 @@
     return Math.round(val).toLocaleString() + "만 원";
   }
 
+  // ── 예상 환급 구간 (2026-12-10.20) ───────────────────────────────
+  // worker.js 와 같은 경계를 쓴다. 금액은 세무사 검토로 확정되는 추정값이므로
+  // 하한을 정밀하게 쓰지 않고 100·300·500·1,000·2,000만 원 경계의 굵은 구간으로 보여 준다.
+  // ("약 250만원 ~ 500만원" 같은 숫자가 고객 화면에 그대로 나오면 금액을 확정한 것처럼 읽힌다)
+  const REFUND_BRACKETS = [
+    { upTo: 100, label: "추가 검토 필요" },
+    { upTo: 300, label: "100~300만 원" },
+    { upTo: 500, label: "300~500만 원" },
+    { upTo: 1000, label: "500~1,000만 원" },
+    { upTo: 2000, label: "1,000~2,000만 원" },
+    { upTo: Infinity, label: "2,000만 원 이상" }
+  ];
+
+  /** 금액(만원) 하나가 속하는 구간 번호 (0 = 100만 원 미만 · 추가 검토 필요)
+   *  상한을 포함한다: 100 → 100~300, 500 → 300~500, 2,000 → 1,000~2,000.
+   */
+  function refundBracketIndex(man) {
+    const v = Math.max(0, Number(man) || 0);
+    if (v < REFUND_BRACKETS[0].upTo) return 0;
+    for (let i = 1; i < REFUND_BRACKETS.length; i++) {
+      if (v <= REFUND_BRACKETS[i].upTo) return i;
+    }
+    return REFUND_BRACKETS.length - 1;
+  }
+
+  function refundBracketLabel(man) {
+    return REFUND_BRACKETS[refundBracketIndex(man)].label;
+  }
+
+  /** 예상 환급 범위(만원) → 구간 라벨.  예) (250, 500) → "300~500만 원" */
+  function formatRefundBracket(minMan, maxMan) {
+    const mx = Math.max(0, Number(maxMan) || 0);
+    const mn = Math.max(0, Number(minMan) || 0);
+    const hi = refundBracketIndex(mx);
+    if (hi === 0) return REFUND_BRACKETS[0].label;
+    const lo = refundBracketIndex(mn);
+    if (lo >= hi) return REFUND_BRACKETS[hi].label;
+    // 상단 구간(2,000만 원 이상)은 아래가 곧 2,000만 원이므로 min 이 더 아래 구간에서 시작하면
+    // 그 구간의 시작부터 "…만 원 이상"으로 내려 잡는다.
+    if (hi === REFUND_BRACKETS.length - 1) {
+      if (lo === 0) return REFUND_BRACKETS[hi].label;
+      return REFUND_BRACKETS[lo].label.split("~")[0] + "만 원 이상";
+    }
+    if (lo === 0 || hi - lo < 2) return REFUND_BRACKETS[hi].label;
+    return REFUND_BRACKETS[lo].label.split("~")[0] + "~" + REFUND_BRACKETS[hi].label.split("~")[1];
+  }
+
+  /** "환급 가능 여부" 한 줄 — worker 의 estimation.eligibilityLabel 과 같은 기준 */
+  function refundEligibilityOf(minMan, maxMan, opts) {
+    const mx = Math.max(0, Number(maxMan) || 0);
+    const conservative = Boolean(opts && opts.conservative);
+    const noData = Boolean(opts && opts.noData);
+    if (mx < 100) {
+      return {
+        refundPossible: false,
+        eligibilityLabel: noData ? "자료 부족 · 정밀 검토 필요" : "세무사 정밀 검토 대상"
+      };
+    }
+    if (mx >= 300 && !conservative) {
+      return { refundPossible: true, eligibilityLabel: "환급 가능성 높음" };
+    }
+    return { refundPossible: true, eligibilityLabel: "환급 가능 · 세무사 정밀 검토" };
+  }
+
   function calcAndShow() {
     const isMetro = selectedRegion === "수도권";
     const paidCap = parseInt(document.getElementById("paidTaxBand").value, 10) || 2500;
@@ -1343,10 +1409,16 @@
     }
     if (totalMax < totalMin) totalMax = totalMin;
 
-    lastEstimateText = totalMin === totalMax ? "약 " + fmtMan(totalMin) : "약 " + fmtMan(totalMin) + " ~ " + fmtMan(totalMax);
+    // 2026-12-10.20: 결과는 금액 두 개를 나란히 쓰지 않고 "환급 가능 여부 + 굵은 구간"으로.
+    //  · 구간 라벨은 worker 와 같은 규칙(formatRefundBracket)
+    //  · 모의계산은 납부세액·근로자 조건을 사용자가 직접 넣은 값이라 보수적 상한(conservative)은 걸지 않는다.
+    const bracketLabel = formatRefundBracket(totalMin, totalMax);
+    const elig = refundEligibilityOf(totalMin, totalMax, { conservative: false });
+    lastEstimateText = bracketLabel;
 
     document.getElementById("resTag").textContent = selectedType + " · " + selectedRegion + " 기준";
-    document.getElementById("resRange").textContent = lastEstimateText;
+    document.getElementById("resElig").textContent = elig.eligibilityLabel;
+    document.getElementById("resRange").textContent = bracketLabel;
     document.getElementById("resHint").textContent =
       "청년 등 " + youthCount + "명 · 일반 " + generalCount + "명 증가 / 최근 5년 납부세액 상한 반영";
 
@@ -2001,11 +2073,10 @@
 
     const minMan = Number(est.min || 0);
     const maxMan = Number(est.max || 0);
-    let estText;
-    if (maxMan <= 0) estText = "자료 부족 · 정밀 검토 필요";
-    else if (minMan <= 0) estText = "최대 약 " + fmtWon(maxMan * 10000);
-    else if (minMan === maxMan) estText = "약 " + fmtWon(maxMan * 10000);
-    else estText = "약 " + fmtWon(minMan * 10000) + " ~ " + fmtWon(maxMan * 10000);
+    // 시트 '예상환급구간' 열 — 2026-12-10.20 부터 정밀한 끝자리 대신 깔끔한 구간 라벨.
+    //  예) min 250 · max 500 → "300~500만 원" (금액이 잡혀야 말한다 — 100만 원 미만은 "추가 검토 필요")
+    //  원금액은 바로 옆 est_min·est_max 열에 그대로 남는다.
+    const estText = est.bracketLabel || formatRefundBracket(minMan, maxMan);
 
     const won = (n) => Number(n || 0);
     // 연도별 한 줄: 신고 공급가액(부가세 신고)·전자세금계산서·현금영수증·납부세액을 있는 것만 적는다.
@@ -2220,20 +2291,22 @@
             : "홈택스에서 사업장 정보를 받지 못했습니다. 사업자등록번호를 입력하시면 그 번호로 조회합니다."
         }${bizState.sheetStatus && !/^계속/.test(bizState.sheetStatus) ? `<br/><span style="color:#b45309;font-weight:700;">사업자 상태: ${esc(bizState.sheetStatus)}</span> — 폐업 사업장은 홈택스 목록에 나오지 않아 담당자가 직접 확인합니다.` : ""}</div></div>`;
 
-    // 결과 요약 — ① 환급액 여부(예상 구간) ② 이월세액 여부만 보여 준다.
+    // 결과 요약 — ① 환급 가능 여부 ② 대략적인 예상 환급 구간 ③ 이월세액 여부를 한눈에.
     // (세액·매출·납부 같은 상세 수치는 고객 화면에 노출하지 않는다.)
     const maxMan = Number(fields.est_max || 0);
-    let refundLine, refundTone;
-    if (maxMan >= 30) {
-      refundLine = "예상 환급액 있음 · 최대 약 " + fmtWon(maxMan * 10000);
-      refundTone = "#4ade80";
-    } else if (maxMan > 0) {
-      refundLine = "환급 가능성 낮음 · 최대 약 " + fmtWon(maxMan * 10000);
-      refundTone = "#fbbf24";
-    } else {
-      refundLine = "환급 대상 없음 · 정밀 확인 필요";
-      refundTone = "#fbbf24";
-    }
+    const estMinMan = Number(fields.est_min || 0);
+    // 워커가 내려준 라벨을 우선 쓰고, 없으면(옛 응답·시트 재계산) 화면에서 같은 규칙으로 만든다.
+    const bracketLabel = est.bracketLabel
+      ? String(est.bracketLabel)
+      : formatRefundBracket(estMinMan, maxMan);
+    const elig = est.eligibilityLabel
+      ? { refundPossible: est.refundPossible !== false, eligibilityLabel: String(est.eligibilityLabel) }
+      : refundEligibilityOf(estMinMan, maxMan, {
+          conservative: est.conservative === true,
+          noData: !est || est.max === undefined || est.max === null
+        });
+    const eligTone = elig.refundPossible ? "#4ade80" : "#fbbf24";
+    const bracketTone = /추가 검토 필요/.test(bracketLabel) ? "#fbbf24" : "#4ade80";
 
     // 납부세액이 확인되지 않은 조회는 보수적 상한만 보여 준다 — 그 사실을 금액 옆에 명시한다.
     // (2026-12-10.19: 공제 항목만으로 수천만 원이 찍혀 기대를 과장하던 문제)
@@ -2263,11 +2336,13 @@
     box.innerHTML = `
       <div class="report-head">✅ 홈택스 인증 완료 · ${esc(bizName)}</div>
       ${bizCardsHtml}
-      <div class="report-label">환급액 · 이월세액 확인 결과</div>
+      <div class="report-label">환급 가능 여부 · 이월세액 확인 결과</div>
       <div class="result-box" style="text-align:left;margin:6px 0 0;padding:20px 18px;">
         <div class="result-tag">최근 5년 자료 확인 완료</div>
-        <div style="font-size:13px;color:#bfdbfe;margin-bottom:2px;">환급액</div>
-        <div style="font-size:21px;font-weight:800;letter-spacing:-0.02em;color:${refundTone};">${esc(refundLine)}</div>
+        <div style="font-size:13px;color:#bfdbfe;margin-bottom:2px;">환급 가능 여부</div>
+        <div id="resEligLive" style="font-size:21px;font-weight:800;letter-spacing:-0.02em;color:${eligTone};">${esc(elig.eligibilityLabel)}</div>
+        <div style="font-size:13px;color:#bfdbfe;margin-top:12px;margin-bottom:2px;">대략적인 예상 환급 구간</div>
+        <div id="resBracketLive" style="font-size:21px;font-weight:800;letter-spacing:-0.02em;color:${bracketTone};">${esc(bracketLabel)}</div>
         <div style="font-size:13px;color:#bfdbfe;margin-top:12px;margin-bottom:2px;">이월세액</div>
         <div style="font-size:17px;font-weight:800;color:${carryTone};">${esc(carryLine)}</div>
         ${estNotice ? `<div style="font-size:12px;color:#fde68a;margin-top:10px;line-height:1.6;">※ ${esc(estNotice)}</div>` : ""}
