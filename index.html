@@ -1419,6 +1419,9 @@
     document.getElementById("resTag").textContent = selectedType + " · " + selectedRegion + " 기준";
     document.getElementById("resElig").textContent = elig.eligibilityLabel;
     document.getElementById("resRange").textContent = bracketLabel;
+    // 환급이 안 잡힘(“세무사 정밀 검토 대상”)은 녹색이 아니라 주황으로 — 가능으로 오해되지 않게
+    document.getElementById("resElig").style.color = elig.refundPossible ? "#4ade80" : "#fbbf24";
+    document.getElementById("resRange").style.color = /추가 검토 필요/.test(bracketLabel) ? "#fbbf24" : "";
     document.getElementById("resHint").textContent =
       "청년 등 " + youthCount + "명 · 일반 " + generalCount + "명 증가 / 최근 5년 납부세액 상한 반영";
 
