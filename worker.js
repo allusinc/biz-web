@@ -66,7 +66,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.1-biz";
+const WORKER_VERSION = "2026-12-10.2-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1136,11 +1136,15 @@ function isTokenExpired(res) {
   return /OACX_TOKEN_ERROR/i.test(code) || /토큰 검증 실패/.test(msg);
 }
 
-/** 승인 전 응답(토큰 검증 실패·미인증) 판별 */
+/**
+ * 승인 전 응답(토큰 검증 실패·미인증)의 문구 패턴.
+ * Result === false 하나만으로 '대기'로 묶으면, 근로복지공단이 사유와 함께 거절한 응답
+ * (사업장 미가입·대표자 불일치 등)까지 전부 "아직 승인이 확인되지 않았습니다"로 가려진다.
+ */
+const AUTH_PENDING_RE = /토큰 검증 실패|토큰이 유효하지|토큰 유효 시간 만료|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패|승인 대기|인증 대기/;
 function isAuthPending(res) {
   const msg = String((res && (res.Message || res.TargetMessage)) || "");
-  if (res && (res.Result === false || res.Result === "false")) return true;
-  return /토큰 검증 실패|토큰이 유효하지|토큰 유효 시간 만료|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패/.test(msg);
+  return AUTH_PENDING_RE.test(msg);
 }
 
 /**
@@ -1194,6 +1198,35 @@ function tilkoErr(res) {
   return safeCustomerMessage(res.TargetMessage || res.Message, "자료를 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.");
 }
 
+/**
+ * 틸코가 내려준 '실제 사유'(한글)만 뽑는다. 대기 안내 문구·내부 문구·영문 코드는 null.
+ * 예: "사업장이 존재하지 않습니다", "대표자 정보가 일치하지 않습니다"
+ */
+function customerReason(res) {
+  const msg = cleanMessage(res && (res.TargetMessage || res.Message));
+  if (!msg) return null;
+  if (AUTH_PENDING_RE.test(msg)) return null;
+  return safeCustomerMessage(msg, "") || null;
+}
+
+/**
+ * LoginCheck 응답 판정 — 승인 / 만료 / 승인 대기 / 사유 있는 실패를 구분한다.
+ *  - 승인 대기: 명확한 대기 문구, 사유 없는 틸코 오류(HTTP 500 "An error has occurred."),
+ *              또는 Status="OK" + Result=false 인데 사유가 비어 있는 경우(판단 근거 없음).
+ *  - 실패: 사유가 한글로 내려온 경우 → 그 사유를 그대로 화면에 전달한다.
+ */
+function comwelLoginVerdict(res) {
+  const r = res || {};
+  const approved = r.Status === "OK" && !(r.Result === false || r.Result === "false");
+  const expired = !approved && isTokenExpired(r);
+  const reason = approved || expired ? null : customerReason(r);
+  const pending =
+    !approved &&
+    !expired &&
+    (isAuthPending(r) || isGenericTilkoError(r) || (r.Status === "OK" && !reason));
+  return { approved, expired, pending, reason };
+}
+
 /* ------------------------------------------------------------------ */
 
 export default {
@@ -1221,6 +1254,8 @@ export default {
           comwel_auth_scope: "identity-only",   // Auth=신원+토큰, 플래그·조건은 최상위
           comwel_auth_encrypted: false,         // 암호화는 IdentityNumber·UserName·UserCellphoneNumber 만
           comwel_status_poll: true,
+          comwel_reason_detail: true,   // LoginCheck 실제 사유를 message/detail로 전달
+          comwel_poll_interval_ms: 12000,
           auto_chain: true,
           biz_status: true
         }
@@ -1522,11 +1557,7 @@ export default {
       try {
         const body = await request.json();
         const res = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const approved = res.Status === "OK" && !(res.Result === false || res.Result === "false");
-        // 토큰이 만료·무효면 몇 번을 기다려도 승인되지 않으므로 다시 요청하도록 안내한다.
-        const expired = !approved && isTokenExpired(res);
-        // 사유 없는 500("An error has occurred.")은 승인 전과 구분할 수 없으므로 대기로 본다.
-        const pending = !approved && !expired && (isAuthPending(res) || res.Status === "OK" || isGenericTilkoError(res));
+        const { approved, expired, pending, reason } = comwelLoginVerdict(res);
         return json({
           ok: true,
           authenticated: Boolean(approved),
@@ -1535,11 +1566,15 @@ export default {
           retry: expired,
           status: res.Status || null,
           errorCode: res.ErrorCode ?? null,
-          message: expired
+          message: approved
+            ? "고용·산재토탈 인증이 확인되었습니다."
+            : expired
             ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청해 주세요."
             : pending
             ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다."
-            : "고용·산재토탈 인증 상태를 확인하지 못했습니다.",
+            : reason || "고용·산재토탈 인증 상태를 확인하지 못했습니다. 담당 세무사가 직접 확인합니다.",
+          // 화면에서 실제 사유를 작은 글씨로 함께 보여 줄 수 있도록 별도 필드로도 내려준다.
+          detail: !approved && !expired ? reason : null,
           diagnostics: tilkoDiag(res)
         });
       } catch (err) {
@@ -1569,10 +1604,8 @@ export default {
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const approved = login.Status === "OK" && !(login.Result === false || login.Result === "false");
+        const { approved, expired, pending, reason } = comwelLoginVerdict(login);
         if (!approved) {
-          const expired = isTokenExpired(login);
-          const pending = !expired && (isAuthPending(login) || login.Status === "OK" || isGenericTilkoError(login));
           return json({
             ok: false,
             authenticated: false,
@@ -1585,7 +1618,8 @@ export default {
               ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청한 뒤 승인해 주세요."
               : pending
               ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
-              : "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+              : reason || "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+            detail: expired ? null : reason,
             diagnostics: tilkoDiag(login)
           });
         }
@@ -1612,6 +1646,7 @@ export default {
             authenticated: false,
             pending: true,
             message: "아직 고용·산재토탈 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 확인해 주세요.",
+            detail: null,
             diagnostics: { workers: tilkoDiag(worker), payroll: tilkoDiag(payroll) }
           });
         }
@@ -1627,6 +1662,8 @@ export default {
             ok: false,
             authenticated: true,
             message: "고용·산재토탈 근로자 내역을 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.",
+            // 인증은 됐지만 사업장 미가입·자료 없음 등 실제 사유가 있으면 화면에서 확인할 수 있게 한다.
+            detail: customerReason(worker) || customerReason(payroll) || null,
             workers: { errorCode: worker.ErrorCode || null, message: tilkoErr(worker) },
             payroll: { errorCode: payroll.ErrorCode || null, message: tilkoErr(payroll) },
             diagnostics: {
