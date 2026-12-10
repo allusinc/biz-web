@@ -1918,9 +1918,6 @@
     if (failLines.length) noteText = "실패 " + failed.length + "건 — " + failLines.join(" / ");
     if (partialYears.length) noteText += (noteText ? " · " : "") + "일부 연도만 반영: " + partialYears.join(", ");
     if (dateFallback.length) noteText += (noteText ? " · " : "") + "기간 지정 거부로 기본기간만: " + dateFallback.join(", ");
-    if (!failed.length && dateFallback.length === 0 && partialYears.length === 0 && won(d.summary && d.summary.failed)) {
-      noteText = "실패 " + won(d.summary.failed) + "건(사유 미상)";
-    }
 
     // 사업자 상태(계속/휴업/폐업) — 폐업 사업장도 경정청구 대상이라 시트에 따로 남긴다.
     const bizState = bizStateOf(data);
