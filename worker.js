@@ -158,7 +158,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.12-biz";
+const WORKER_VERSION = "2026-12-10.13-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -543,18 +543,23 @@ async function authPayload(body, aesKey) {
 }
 
 /** 세션을 재사용하는 v1.0 평면 payload (인증 필드 + 추가 평문/암호화 필드) */
-async function flatAuthPayload(session, body, extraPlain, extraEnc) {
+async function flatAuthPayload(session, body, extraPlain, extraEnc, opts = {}) {
+  // 휴대폰 필드 이름은 문서·API 에 따라 `UserCellphoneNumber`(표기 정본) 또는
+  // `UserCellphone`(데모 HTML 의 input id) 로 갈린다. 호출부가 명시한다.
+  const phoneMode = opts.phoneFields || "number";
+  const ident = await session.encAll({
+    UserName: body.userName,
+    BirthDate: digits(body.birthDate)
+  });
+  if (phoneMode === "alias" || phoneMode === "both") ident.UserCellphone = await session.encOne(digits(body.phone));
+  if (phoneMode === "number" || phoneMode === "both") ident.UserCellphoneNumber = await session.encOne(digits(body.phone));
   return {
     CxId: body.cxId,
     PrivateAuthType: String(body.authType ?? "0"),
     ReqTxId: body.reqTxId,
     Token: body.token,
     TxId: body.txId,
-    ...(await session.encAll({
-      UserName: body.userName,
-      BirthDate: digits(body.birthDate),
-      UserCellphoneNumber: digits(body.phone)
-    })),
+    ...ident,
     ...(extraPlain || {}),
     ...(await session.encAll(extraEnc))
   };
@@ -1145,6 +1150,8 @@ function firstKeysOf(rows) {
 /** 성공한 파라미터 방식(날짜 평문/암호문, 인증 객체/평면)을 기억해 다음 호출부터 재사용 */
 const dateModeMemo = new Map();
 const authModeMemo = new Map();
+/** 인증계열(logincheck·사업장목록)에서 실제로 통과한 휴대폰 필드 모양 기억 */
+const authShapeMemo = new Map();
 /** 한 번 성공한 날짜 인코딩 — 다른 항목의 첫 시도에도 그대로 쓴다(불필요한 재시도 호출 절약) */
 let preferredDateMode = null;
 
@@ -1407,45 +1414,82 @@ async function runHometaxGroups(session, body, bizEnc, groups, prefetched = {}, 
  * 규격 오류가 나면 평면 방식으로 한 번 바꿔 보고 성공한 쪽을 기억한다.
  */
 async function sendHometaxAuthFamily(session, body, path, opts = {}) {
-  const wantsPhone = /mybusinessregistrations2|logincheck/i.test(path);
   // 2026-12-10.11: Status OK + **0행** 은 "인증은 됐지만 목록이 비었다"는 뜻이다. 예전에는 이걸
   // 성공으로 채택해 필드 별칭을 바꿔 볼 기회를 잃었다(사업자상태 미확인(목록없음)의 한 원인).
-  // 또 틸코 포인트 로그상 이 호출은 과금(200P)이 없었다 = 요청이 규격에서 거부됐을 가능성이 크다.
-  // 그래서 휴대폰 필드 세 가지 모양을 순서대로 확인한다(거부된 호출은 과금되지 않는다).
+  //
+  // 2026-12-10.13 (1단계 자동조회 실패 수정): 틸코는 **규격이 틀리면 포인트를 차감하지 않고**
+  // HTTP 500 "An error has occurred." 만 돌려준다. 규격이 통과하면 승인 전이어도 정상 응답
+  // (Status OK / 토큰 오류·사유)이 온다. 그러므로 사유 없는 500 은 "미승인"이 아니라
+  // "이 필드 모양이 틀렸다"는 신호로 읽고 다음 모양으로 넘어가야 한다.
+  //   · 이전 코드는 UserCellphone(데모 HTML 의 input id)을 1순위로 보내 500 을 맞고,
+  //     stopOnGenericError 로 즉시 반환해 UserCellphoneNumber 모양을 시도조차 못 했다
+  //     (21:25 이후 logincheck 과금 0건 = 실제로는 규격 거부였던 흔적).
+  //   · 통답(Status OK·토큰 오류·사유 있는 오류)이 온 모양은 기억해 다음 호출부터 먼저 쓴다.
   const wantRows = Boolean(opts.wantRows);
+  const isLight = /logincheck/i.test(path);
   const okEnough = (r) => r?.Status === "OK" && (!wantRows || (findArray(r) || []).length > 0);
-  let mode = authModeMemo.get(path) || "object";
-
-  // 1) Auth 객체 + UserCellphone(문서 표기)만 — 가장 정본에 가까운 모양
-  let res = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "alias" }));
-  if (okEnough(res)) return res;
-  // 경량 폴링(logincheck): 미승인 세션은 사유 없는 HTTP 500("An error has occurred.")로 돌아온다.
-  // 이건 규격 거부가 아니므로 다른 휴대폰 필드 모양을 더 시도하지 않고 바로 돌려준다(지연·불필요 호출 방지).
-  if (opts.stopOnGenericError && !isParamError(res) && isGenericTilkoError(res)) return res;
-  let emptyOk = res?.Status === "OK";
-
-  // 2) Auth 객체 + UserCellphoneNumber만(uternaat32 에서 검증된 모양)
-  const r2 = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "number" }));
-  if (okEnough(r2)) return r2;
-  emptyOk = emptyOk || r2?.Status === "OK";
-  if (!emptyOk) res = r2;
-
-  // 3) 두 필드 다(계정에 따라 둘 다 있어야 인식되는 경우)
-  if (wantsPhone) {
-    const r3 = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "both" }));
-    if (okEnough(r3)) return r3;
-    emptyOk = emptyOk || r3?.Status === "OK";
-    if (!emptyOk) res = r3;
+  const shapes = isLight
+    ? [
+        { shape: "object", phone: "number" }, // 데모 문서 표기(UserCellphoneNumber) + Auth 객체
+        { shape: "flat", phone: "number" },   // v1.0 C# 샘플 표기(평면 본문)
+        { shape: "object", phone: "alias" },  // UserCellphone 별칭
+        { shape: "object", phone: "both" }
+      ]
+    : [
+        { shape: "object", phone: "alias" },  // 사업장 목록에서 이미 검증된 순서(유지)
+        { shape: "object", phone: "number" },
+        { shape: "object", phone: "both" },
+        { shape: "flat", phone: "number" }
+      ];
+  const memo = authShapeMemo.get(path);
+  if (memo) {
+    const idx = shapes.findIndex((s) => s.shape + ":" + s.phone === memo);
+    if (idx > 0) shapes.unshift(shapes.splice(idx, 1)[0]);
   }
 
-  // 4) Auth 객체가 거부되면 평면 방식
-  if ((isParamError(res) || !emptyOk) && mode === "object") {
-    const r4 = await sendTilko(session, path, await flatAuthPayload(session, body, {}, {}));
-    if (okEnough(r4)) {
-      authModeMemo.set(path, "flat");
-      return r4;
+  const attempts = [];
+  let best = null; // 사유 없는 500(규격 거부)보다, 실제 사유가 담긴 응답을 남긴다
+  let last = null;
+  for (const s of shapes) {
+    if (session && typeof session.calls === "number" && session.calls >= MAX_TILKO_CALLS) break;
+    const payload = s.shape === "object"
+      ? await authObjectPayload(session, body, {}, {}, { phoneFields: s.phone })
+      : await flatAuthPayload(session, body, {}, {}, { phoneFields: s.phone });
+    const res = await sendTilko(session, path, payload);
+    last = res;
+    const generic = isGenericTilkoError(res);
+    attempts.push({
+      shape: s.shape + ":" + s.phone,
+      http: res?._http ?? null,
+      status: res?.Status || null,
+      errorCode: res?.ErrorCode ?? null,
+      message: cleanMessage(res?.TargetMessage || res?.Message) || null
+    });
+    if (okEnough(res)) {
+      authShapeMemo.set(path, s.shape + ":" + s.phone);
+      return withAttempts(res, attempts);
+    }
+    if (!generic && !best) best = res;
+    // 규격이 통과한 응답이면 필드 모양을 더 바꾸지 않는다.
+    // (단, 사업장 목록이 OK+0행인 경우는 .11 대로 별칭을 바꿔 한 번 더 본다.)
+    const emptyOk = wantRows && res?.Status === "OK" && (findArray(res) || []).length === 0;
+    const decided = !emptyOk && !generic && !isParamError(res) &&
+      (res?.Status === "OK" || isAuthFail(res) || Boolean(String(res?.TargetCode || "").trim()));
+    if (decided) {
+      // 규격이 통과한 응답(승인 전 토큰 오류 등)도 기억한다 — 다음 폴링부터 첫 모양만 보낸다.
+      authShapeMemo.set(path, s.shape + ":" + s.phone);
+      break;
     }
   }
+  return withAttempts(best || last, attempts);
+}
+
+/** 응답에 시도 이력(진단용)을 붙인다 — 고객 화면에는 내보내지 않는다 */
+function withAttempts(res, attempts) {
+  if (!res || typeof res !== "object") return res;
+  try {
+    Object.defineProperty(res, "_attempts", { value: attempts, enumerable: false, configurable: true });
+  } catch (_) { /* 무시 */ }
   return res;
 }
 
@@ -1492,9 +1536,21 @@ function buildHometaxNotes(diagnostics, { nowYear }) {  const notes = [];
   const emptyData = diagnostics.filter((d) => d.empty);
 
   if (emptyData.length) {
-    notes.push(
-      `${emptyData.length}건은 해당 연도 자료(전자세금계산서 발행·수취 내역 등)가 없어 빈 결과로 돌아왔습니다(사이트 응답 문구). 발행 내역이 있는 연도는 집계에 반영됩니다.`
-    );
+    // "개체 참조가 …설정되지 않았습니다" 는 자료가 없다는 뜻이 아니라 **사이트(홈택스) 측 처리 예외**다.
+    // 둘을 같이 적으면 "발행 내역이 없다"로 오해되므로 나눠 적는다(2026-12-10.13).
+    const siteErr = emptyData.filter((d) => /개체 참조|Object reference/i.test(String(d.message || "")));
+    const plainEmpty = emptyData.length - siteErr.length;
+    if (plainEmpty > 0) {
+      notes.push(
+        `${plainEmpty}건은 해당 연도 자료(전자세금계산서 발행·수취 내역 등)가 없어 빈 결과로 돌아왔습니다(사이트 응답 문구). 발행 내역이 있는 연도는 집계에 반영됩니다.`
+      );
+    }
+    if (siteErr.length) {
+      const labels = siteErr.slice(0, 3).map((d) => d.label).join(", ");
+      notes.push(
+        `${siteErr.length}건(${labels})은 홈택스 측 처리 예외(개체 참조 오류)로 응답이 오지 않았습니다. 발행 내역이 없다는 뜻이 아니며, 담당 세무사가 직접 확인합니다.`
+      );
+    }
   }
   // 배달·카드 매출 위주 업종은 전자세금계산서가 없어 매출이 0처럼 보인다 — 무엇을 근거로 했는지 밝힌다.
   const vatDoc = diagnostics.find((d) => d.key === "vatReturn");
@@ -1724,6 +1780,8 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   // 신고도움: 기장의무·경비율 + 홈택스 세션의 사업자 정보(상호·사업자번호·상태·폐업일)
   const helpRes = resOf("help");
   const help = summarizeIncomeTaxHelp(helpRes, nowYear);
+  // 이월세액(이월결손금·결손금 소급공제) 여부 — 있음/없음/확인불가
+  const carryoverTax = summarizeCarryover(helpRes);
 
   const payrollRows = findArray(resOf("payroll")) || [];
   const payrollTotal = sumByKey(payrollRows, ["JigeubGeumAk", "TotalAmount", "SumAmount", "Amount"]).total;
@@ -1782,6 +1840,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     taxDocs,
     taxPaidTotal,
     help,
+    carryoverTax,
     payroll: {
       count: payrollRows.length,
       total: payrollTotal,
@@ -1798,6 +1857,62 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     diagLine,
     notes
   };
+}
+
+/**
+ * 이월세액(이월결손금·이월세액공제·결손금 소급공제 등) 흔적을 종합소득세 신고도움 응답에서 찾는다.
+ *  · 홈택스 응답 필드 코드는 공개 문서가 없어 두 갈래로만 판단한다.
+ *     (a) 항목 이름(한글)에 이월·결손 관련 표현이 있는 값
+ *     (b) 금액 코드 dficRtroRfndTxamt (결손금 소급환급세액)
+ *  · 근거를 못 찾으면 "none" 이라 단정하지 않고 "unknown"(세무사 확인 필요)으로 둔다 —
+ *    없는 것을 없다고 적으면 상담에서 놓친다.
+ */
+const CARRYOVER_TEXT_RE = /이월\s*결손|결손금\s*(이월|공제|소급)|이월\s*세액|이월\s*공제|소급\s*공제/;
+const CARRYOVER_AMOUNT_KEYS = ["dficRtroRfndTxamt"];
+
+function summarizeCarryover(res) {
+  if (!res) return { status: "unknown", amount: null, items: [], note: "신고도움 응답 없음" };
+  if (res.Status !== "OK") return { status: "unknown", amount: null, items: [], note: "신고도움 조회 실패" };
+
+  const items = [];
+  const walk = (node, depth) => {
+    if (!node || typeof node !== "object" || depth > 6 || items.length >= 6) return;
+    for (const [k, v] of Object.entries(node)) {
+      if (typeof v === "string") {
+        if (CARRYOVER_TEXT_RE.test(v)) items.push({ key: k, label: v.slice(0, 40) });
+      } else if (v && typeof v === "object") {
+        walk(v, depth + 1);
+      }
+    }
+  };
+  walk(res, 0);
+
+  let amount = null;
+  for (const want of CARRYOVER_AMOUNT_KEYS) {
+    let found = null;
+    const dig = (node, depth) => {
+      if (found !== null || !node || typeof node !== "object" || depth > 6) return;
+      for (const [k, v] of Object.entries(node)) {
+        if (k.toLowerCase() === want.toLowerCase()) {
+          const n = toNum(v);
+          if (n !== null) { found = n; return; }
+        }
+        if (v && typeof v === "object") dig(v, depth + 1);
+      }
+    };
+    dig(res, 0);
+    if (found !== null && found !== 0) amount = (amount || 0) + found;
+  }
+
+  if (items.length || (amount && amount > 0)) {
+    return {
+      status: "present",
+      amount: amount && amount > 0 ? amount : null,
+      items: items.slice(0, 5),
+      note: "종합소득세 신고도움 응답에서 이월 관련 항목을 확인했습니다."
+    };
+  }
+  return { status: "none", amount: null, items: [], note: "신고도움 응답에 이월 관련 항목이 없습니다." };
 }
 
 /** 종합소득세 신고도움 응답 정리 — 기장의무·경비율·사업자 상태 */
@@ -2145,8 +2260,8 @@ function isTokenExpired(res) {
  */
 const AUTH_PENDING_RE = /토큰 검증 실패|토큰이 유효하지|인증이 완료되지|인증을 완료하지|인증 미완료|미승인|승인이 확인되지|승인 대기|인증 대기|인증 진행|진행 중|인증을 진행할 수 없습니다|로그인 요청이 실패|서명 대기|서명을 기다|응답이 없|응답을 기다|요청을 기다|아직 인증/;
 
-/** 명백한 거절·만료 문구 — 이 경우에는 '대기'가 아니라 사유를 보여 주고 폴링을 멈춘다. */
-const AUTH_REJECT_RE = /유효\s*시간.*(만료|지났|초과)|만료되었|사업장(이|은)?\s*(존재하지|없)|등록된 사업장이 없|가입되어 있지 않|가입되지 않|등록되어 있지 않|일치하지 않|명의가 다릅/;
+/** 명백한 거절·점검이해 문구 — 이 경우에는 '대기'가 아니라 사유를 보여 주고 폴링을 멈춘다. */
+const AUTH_REJECT_RE = /유효\s*시간.*(만료|지났|초과)|만료되었|사업장(이|은)?\s*(존재하지|없)|등록된 사업장이 없|가입되어 있지 않|가입되지 않|등록되어 있지 않|일치하지 않|명의가 다릅|야간\s*(점검|서|작업)|서비스\s*점검|점검\s*(중|시간)|이용이\s*제한|사용이\s*제한|요청이\s*취소|인증이\s*취소|승인이\s*거절|거절되었|처리할 수 없습니다/;
 
 /** 간편인증 요청 후 이 시간 안의 토큰 오류는 "아직 승인 전"으로 본다(사용자가 앱에서 승인하는 시간). */
 const COMWEL_TOKEN_GRACE_MS = 180000; // 3분
@@ -2245,6 +2360,16 @@ function comwelFailureCodes(worker, payroll) {
   return { workers: pick(worker), payroll: pick(payroll) };
 }
 
+/** 홈택스 응답의 실제 사유를 한 줄로 — 오류 코드 + 한글 사유(내부 키·영문 문구 제외) */
+function hometaxDetailText(res) {
+  if (!res) return null;
+  const parts = [];
+  if (res.ErrorCode) parts.push("코드 " + res.ErrorCode);
+  const ko = safeCustomerMessage(cleanMessage(res.TargetMessage || res.Message), "");
+  if (ko) parts.push(ko.slice(0, 100));
+  return parts.length ? parts.join(" · ") : null;
+}
+
 /**
  * 틸코가 내려준 '실제 사유'(한글)만 뽑는다. 대기 안내 문구·내부 문구·영문 코드는 null.
  * 예: "사업장이 존재하지 않습니다", "대표자 정보가 일치하지 않습니다"
@@ -2256,39 +2381,66 @@ function customerReason(res) {
   return safeCustomerMessage(msg, "") || null;
 }
 
+/** 고용·산재 응답의 실제 사유를 한 줄 안내로 — 코드 + 한글 사유(영문·내부 키는 숨김) */
+function comwelDetailText(res) {
+  if (!res) return null;
+  const ko = safeCustomerMessage(cleanMessage(res.TargetMessage || res.Message), "");
+  const parts = [];
+  if (res.ErrorCode) parts.push("코드 " + res.ErrorCode);
+  if (ko) parts.push(ko.slice(0, 100));
+  const target = String(res.TargetCode || "").trim();
+  if (!parts.length && target && !/OACX_TOKEN_ERROR/i.test(target)) parts.push("구분 " + target.slice(0, 40));
+  return parts.length ? parts.join(" · ") : null;
+}
+
 /**
  * LoginCheck 응답 판정 — 승인 / 만료 / 승인 대기 / 사유 있는 실패를 구분한다.
- *  - 승인 대기: 명확한 대기 문구, 사유 없는 틸코 오류(HTTP 500 "An error has occurred."),
- *              또는 Status="OK" + Result=false 인데 사유가 비어 있는 경우(판단 근거 없음).
- *  - 실패: 사유가 한글로 내려온 경우 → 그 사유를 그대로 화면에 전달한다.
+ *  - 승인 대기: 명확한 대기 문구 또는 요청 후 3분(COMWEL_TOKEN_GRACE_MS) 안의 토큰 오류.
+ *  - 실패: 사유가 한글로 내려온 경우 · 거절·점검 문구 · 토큰 오류가 아닌 코드 → 사유를 전달하고 멈춘다.
+ *  - 2026-12-10.13: 3분이 지났는데도 승인이 아니면 사유가 비어 있어도 pending 으로 덮지 않는다.
+ *    (이전에는 21:25 실행에서 공단이 돌려준 코드·사유가 화면에서 보이지 않았다.)
  */
 function comwelLoginVerdict(res, opts = {}) {
   const r = res || {};
+  const detail = comwelDetailText(r);
   const approved = r.Status === "OK" && !(r.Result === false || r.Result === "false");
-  if (approved) return { approved: true, expired: false, pending: false, reason: null };
+  if (approved) return { approved: true, expired: false, pending: false, reason: null, detail: null, tokenErr: false, elapsed: null };
 
   const msg = String(r.TargetMessage || r.Message || "");
   const tokenErr = isTokenExpired(r);
   const rejected = AUTH_REJECT_RE.test(msg);
 
   // 인증 요청 시각(authAt)을 알면 그 뒤 3분 안의 토큰 오류는 "승인 전"으로 본다.
-  // authAt 이 없으면 만료로 단정하지 않고 대기 쪽으로 둔다(성급히 중단하지 않는 쪽이 안전).
   const authAt = Number(opts.authAt || 0);
   const elapsed = authAt > 0 ? Date.now() - authAt : null;
   const withinGrace = elapsed === null ? true : elapsed >= 0 && elapsed < COMWEL_TOKEN_GRACE_MS;
   const explicitExpired = /유효\s*시간.*(만료|지났|초과)|만료되었|expired/i.test(msg);
 
-  const expired = !approved && (explicitExpired || (tokenErr && !withinGrace));
-  // 사유가 없고(대기 문구·영문·내부 문구) 만료도 아니면 → 계속 기다린다.
-  //  · 승인 전 미승인 문구, 사유 없는 HTTP 500, 알 수 없는 응답이 모두 여기로 온다.
-  // 사유가 한글로 내려오면 → 그 사유를 보여 주고 폴링을 멈춘다(거절·미가입·불일치 등).
-  let reason = expired ? null : customerReason(r);
-  if (!reason && !expired && rejected) {
-    // 거절 문구가 대기 문구 패턴과 겹쳐 걸러졌을 때의 보완(한글 사유만).
-    reason = safeCustomerMessage(cleanMessage(msg), "") || null;
+  // 1) 유효시간 만료 → 재요청 안내
+  if (explicitExpired || (tokenErr && !withinGrace)) {
+    return { approved: false, expired: true, pending: false, reason: null, detail, tokenErr, rejected, elapsed };
   }
-  const pending = !approved && !expired && !reason;
-  return { approved, expired, pending, reason, tokenErr, rejected, elapsed };
+  // 2) 한글 사유가 내려온 경우 → 그 사유를 보여 주고 멈춘다
+  const reason = customerReason(r);
+  if (reason) {
+    return { approved: false, expired: false, pending: false, reason, detail, tokenErr, rejected, elapsed };
+  }
+  // 3) 거절·점검·취소 등 명확한 문구
+  if (rejected) {
+    return {
+      approved: false, expired: false, pending: false,
+      reason: safeCustomerMessage(cleanMessage(msg), "") || null,
+      detail, tokenErr, rejected, elapsed
+    };
+  }
+  // 4) 토큰 오류가 아닌 명확한 코드가 오면 대기가 아니라 실패로 본다
+  const target = String(r.TargetCode || "").trim();
+  if (target && !/OACX_TOKEN_ERROR/i.test(target)) {
+    return { approved: false, expired: false, pending: false, reason: null, detail, tokenErr, rejected, elapsed };
+  }
+  // 5) 그 밖(사유 없는 500·빈 응답) — 유예 시간 안에서만 '승인 전'으로 기다린다
+  const pending = withinGrace;
+  return { approved: false, expired: false, pending, reason: null, detail, tokenErr, rejected, elapsed };
 }
 
 /* ------------------------------------------------------------------ */
@@ -2333,15 +2485,19 @@ export default {
           comwel_status_poll: true,
           comwel_pending_grace_ms: COMWEL_TOKEN_GRACE_MS,
           comwel_reason_detail: true,   // LoginCheck 실제 사유를 message/detail로 전달
+          comwel_detail_codes: true,    // 2026-12-10.13: detail 에 코드(ErrorCode)·사유를 함께 전달
           comwel_error_codes: true,     // 데이터 API 실패 시 ErrorCode/TargetCode를 errorCodes로 전달
           comwel_poll_interval_ms: 8000,
           comwel_poll_first_ms: 6000,       // 폰 승인 직후 첫 확인(짧게) — 이후 8초 간격
-          comwel_poll_max: 8,
-          comwel_check_retry: 3,            // 확인 중 미승인이면 4초 간격 3회 재확인(중단 없음)
+          comwel_poll_max: 8,               // 2단계 승인확인 누적 상한(자동) — 프론트가 강제
+          comwel_poll_manual_extra: 3,      // 수동 버튼 클릭 시에만 추가 허용
+          comwel_check_retry: 2,            // 확인 중 미승인이면 재확인(같은 예산에서 차감)
           auto_chain: true,
           biz_status: true,
           hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
-          hometax_cellphone_alias: "alias>number>both", // 2026-12-10.11: 사업장목록·logincheck 휴대폰 필드 3모양 순차 확인
+          hometax_logincheck_shapes: "object:number>flat:number>object:alias>object:both", // 2026-12-10.13: 규격 거부(0P)면 다음 모양
+          hometax_cellphone_alias: "alias>number>both" // 2026-12-10.11: 사업장목록 휴대폰 필드 순차 확인
+          ,carryover_tax: true,             // 2026-12-10.13: 신고도움 응답에서 이월세액 있음/없음/확인필요
           hometax_bizlist_empty_retry: true, // 2026-12-10.11: 사업장목록 OK+0행이면 필드 별칭 바꿔 1회 더
           hometax_dates_plain: true,        // StartDate/EndDate 평문 + 실패 시 암호문 대체 재시도
           hometax_date_range: "yearly-365", // 2026-12-10.11: 연도별(365일 이내·윤년 366일 차단)
@@ -2407,32 +2563,41 @@ export default {
       try {
         const body = await request.json();
         const session = await createTilkoSession(env.TILKO_API_KEY);
-        const checkRes = await sendHometaxAuthFamily(
-          session,
-          body,
-          "/api/v1.0/hometaxsimpleauth/logincheck",
-          { stopOnGenericError: true }
-        );
+        // 필드 모양을 바꿔 가며 실제로 통과하는 규격을 찾는다(규격 거부는 과금 없음).
+        const checkRes = await sendHometaxAuthFamily(session, body, "/api/v1.0/hometaxsimpleauth/logincheck");
         const cls = classifyAuthRes(checkRes);
         const msg = cleanMessage(checkRes?.TargetMessage || checkRes?.Message);
+        // 진단: 어떤 모양을 보냈고 무엇이 돌아왔는지(키·토큰은 담지 않는다)
+        const diagnostics = {
+          status: checkRes?.Status || null,
+          errorCode: checkRes?.ErrorCode ?? null,
+          targetCode: checkRes?.TargetCode || null,
+          http: checkRes?._http ?? null,
+          message: msg || null,
+          attempts: checkRes?._attempts || null
+        };
         if (cls === "ok") {
           return json({
             ok: true,
             authenticated: true,
             pending: false,
             staffName,
-            message: "홈택스 간편인증이 확인되었습니다."
+            message: "홈택스 간편인증이 확인되었습니다.",
+            diagnostics
           });
         }
         return json({
           ok: true,
           authenticated: false,
-          pending: true,
+          pending: cls === "pending" || cls === "unknown",
           staffName,
           status: checkRes?.Status || null,
+          errorCode: checkRes?.ErrorCode ?? null,
+          detail: hometaxDetailText(checkRes),
           message: cls === "pending"
             ? safeCustomerMessage(msg, "아직 홈택스 간편인증 승인이 확인되지 않았습니다.")
-            : "아직 홈택스 간편인증 승인이 확인되지 않았습니다."
+            : "아직 홈택스 간편인증 승인이 확인되지 않았습니다.",
+          diagnostics
         });
       } catch (err) {
         return json({ ok: false, authenticated: false, pending: true, message: err.message }, 500);
@@ -2667,6 +2832,7 @@ export default {
           bizList: { status: bizStatus, message: bizMessage, http: bizHttp, rows: bizSummary.rawCount || 0, source: bizSource },
           selectedBiz,
           data: collected,
+          carryoverTax: collected.carryoverTax || null,
           estimation
         });
       } catch (err) {
@@ -2756,7 +2922,7 @@ export default {
       try {
         const body = await request.json();
         const res = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const { approved, expired, pending, reason, tokenErr, elapsed } = comwelLoginVerdict(res, { authAt: body.authAt });
+        const { approved, expired, pending, reason, tokenErr, elapsed, detail } = comwelLoginVerdict(res, { authAt: body.authAt });
         return json({
           ok: true,
           authenticated: Boolean(approved),
@@ -2765,6 +2931,7 @@ export default {
           retry: expired,
           status: res.Status || null,
           errorCode: res.ErrorCode ?? null,
+          targetCode: res.TargetCode || null,
           elapsedMs: elapsed,
           message: approved
             ? "고용·산재토탈 인증이 확인되었습니다."
@@ -2773,8 +2940,8 @@ export default {
             : pending
             ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다."
             : reason || "고용·산재토탈 인증 상태를 확인하지 못했습니다. 담당 세무사가 직접 확인합니다.",
-          // 화면에서 실제 사유를 작은 글씨로 함께 보여 줄 수 있도록 별도 필드로도 내려준다.
-          detail: !approved && !expired ? reason : null,
+          // 화면의 작은 안내 줄에 틸코·공단이 돌려준 실제 코드·사유를 그대로 보여 준다.
+          detail: approved ? null : detail,
           diagnostics: tilkoDiag(res)
         });
       } catch (err) {
@@ -2814,7 +2981,7 @@ export default {
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const { approved, expired, pending, reason, elapsed } = comwelLoginVerdict(login, { authAt: body.authAt });
+        const { approved, expired, pending, reason, elapsed, detail: loginDetail } = comwelLoginVerdict(login, { authAt: body.authAt });
         if (!approved) {
           return json({
             ok: false,
@@ -2830,7 +2997,7 @@ export default {
               : pending
               ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
               : reason || "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
-            detail: expired ? null : reason,
+            detail: expired ? null : (reason || loginDetail),
             diagnostics: tilkoDiag(login)
           });
         }
