@@ -188,6 +188,15 @@
  *      LoginCheck 없이 곧바로 데이터 조회로 간다(수동 버튼 직접 호출만 LoginCheck).
  *      skipLoginCheck 데이터 호출이 미인증/토큰 오류를 내면 그 오류를 그대로 반환한다.
  *
+ *  ✅ 2026-12-10.19 — 예상 환급액 보수적 하향
+ *    납부세액이 0건(taxPaidTotal === 0)인 조회는 납부세액 상한이 걸리지 않아, 공제 항목만
+ *    더한 직원 5명 기준 2,880만~4,943만 원이 그대로 찍혔다(사용자: "큰 금액보다는 낮은 금액으로").
+ *    환급은 납부한 세금을 돌려받는 것이므로 납부세액이 확인되지 않으면 근거가 없다.
+ *    → 납부세액 미확인 시 ① 근로자 확인 시 1인당 50만~100만 원·최대 500만 원,
+ *      ② 인원도 미확인 시 100만~300만 원으로 제한하고, estimation.conservative=true 와
+ *      notice("납부세액 미확인으로 보수적 최소 기준을 반영…")를 함께 내려 화면에 표시한다.
+ *    납부세액이 확인된 경우(taxPaidTotal > 0)는 기존처럼 납부세액 상한(90%/100%)을 쓴다.
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -204,7 +213,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.18-biz";
+const WORKER_VERSION = "2026-12-10.19-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -2113,6 +2122,25 @@ const CREDIT = {
   noranLimit: 500
 };
 
+/**
+ * 납부세액이 확인되지 않았을 때의 보수적 상한 (만원).
+ *
+ * 왜 필요한가: 환급은 **납부한 세금을 돌려받는 것**이라 납부세액이 확인되지 않으면
+ * 실제 환급 가능액의 근거가 없다. 그런데 공제 항목만으로 계산하면 직원 5명 기준
+ * 2,880만~4,943만 원처럼 수천만 원이 찍혀 고객 기대를 과장했다(2026-12-10 사용자 요청:
+ * "큰 금액보다는 낮은 금액으로 보여지게").
+ *  · 근로자 인원이 확인된 경우: 1인당 50만~100만 원, 최대 500만 원
+ *  · 인원도 확인되지 않은 경우: 기본 100만~300만 원
+ *  · 실제 납부세액이 확인되면(taxPaidTotal > 0) 이 상한은 쓰지 않고 납부세액 상한을 쓴다.
+ */
+const UNVERIFIED_CAP = {
+  perEmployeeMin: 50,
+  perEmployeeMax: 100,
+  baseMin: 100,
+  baseMax: 300,
+  hardMax: 500
+};
+
 function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro, cashSales }) {
   const lines = [];
   let min = 0;
@@ -2126,7 +2154,16 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
 
   // 수집된 자료가 전혀 없으면 금액을 만들지 않는다.
   if (!(salesTotal > 0) && !(taxPaidTotal > 0) && !(employees > 0)) {
-    return { min: 0, max: 0, lines: [], salesTotal, purchaseTotal, basis: { employees: employees ?? null, youthEmployees: youthEmployees ?? null, taxPaidTotal, cashSales: Number(cashSales) || 0, metro: Boolean(metro) } };
+    return {
+      min: 0,
+      max: 0,
+      lines: [],
+      salesTotal,
+      purchaseTotal,
+      conservative: false,
+      notice: "",
+      basis: { employees: employees ?? null, youthEmployees: youthEmployees ?? null, taxPaidTotal, cashSales: Number(cashSales) || 0, metro: Boolean(metro) }
+    };
   }
 
   if (employees && employees > 0) {
@@ -2158,13 +2195,36 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
 
   // 실제 납부세액을 넘는 환급은 불가능하므로 상한을 납부세액으로 제한
   // (min·max 는 만원 단위, taxPaidTotal 은 원 단위 — 단위를 맞춰야 상한이 걸린다)
-  if (taxPaidTotal > 0) {
-    const paidMan = Math.round(Number(taxPaidTotal) / 10000);
+  const paidMan = Number(taxPaidTotal) > 0 ? Math.round(Number(taxPaidTotal) / 10000) : 0;
+  let conservative = false;
+  let notice = "";
+
+  if (paidMan > 0) {
+    // ① 납부세액이 확인된 경우: 납부한 세금 안에서만. (돌려받을 수 있는 최대치가 곧 납부세액)
     min = Math.min(min, Math.round(paidMan * 0.9));
     max = Math.min(max, paidMan);
+  } else if (max > 0) {
+    // ② 납부세액이 확인되지 않은 경우: 공제 항목만으로 계산한 수천만 원은 근거가 없다.
+    //    → 보수적 상한(1인당 50만~100만 원, 최대 500만 원 / 인원 미확인 시 100만~300만 원).
+    const empN = Math.max(0, Math.floor(Number(employees) || 0));
+    const capMin = empN > 0 ? Math.min(empN * UNVERIFIED_CAP.perEmployeeMin, UNVERIFIED_CAP.baseMax) : UNVERIFIED_CAP.baseMin;
+    const capMax = empN > 0
+      ? Math.min(empN * UNVERIFIED_CAP.perEmployeeMax, UNVERIFIED_CAP.hardMax)
+      : UNVERIFIED_CAP.baseMax;
+    min = Math.min(min, capMin);
+    max = Math.min(max, capMax);
+    min = Math.min(min, max);
+    conservative = true;
+    notice = "납부세액 미확인으로 보수적 최소 기준을 반영했습니다(실제 납부세액 확인 후 변동).";
+    lines.push({
+      label: "보수적 기준 상한 적용",
+      min: 0,
+      max: 0,
+      note: `납부세액이 확인되지 않아 ${empN > 0 ? `근로자 ${empN}명 · 1인당 ${UNVERIFIED_CAP.perEmployeeMin}만~${UNVERIFIED_CAP.perEmployeeMax}만 원, 최대 ${UNVERIFIED_CAP.hardMax}만 원` : `${UNVERIFIED_CAP.baseMin}만~${UNVERIFIED_CAP.baseMax}만 원`}으로 제한`
+    });
   }
 
-  if (max === 0 && salesTotal > 0 && taxPaidTotal > 0) {
+  if (max === 0 && salesTotal > 0 && paidMan > 0) {
     // 데이터는 있으나 공제 항목을 특정할 수 없는 경우: 규모 기반 참고 구간
     // (납부세액이 확인되지 않으면 환급액을 만들어 내지 않는다 — 납부하지 않은 세금은 돌려받을 수 없다)
     const base = Math.round(Math.max(50, Math.min(300, (salesTotal / 100000000) * 8)));
@@ -2179,6 +2239,8 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
     lines,
     salesTotal,
     purchaseTotal,
+    conservative,
+    notice,
     basis: {
       employees: employees ?? null,
       youthEmployees: youthEmployees ?? null,

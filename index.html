@@ -2073,6 +2073,10 @@
     const carryText = carry.status === "present"
       ? "이월세액 있음" + (carryOver > 0 ? "(" + carryOver.toLocaleString() + "원)" : "")
       : carry.status === "none" ? "이월세액 없음" : "이월세액 확인필요";
+    // 납부세액이 확인되지 않아 보수적 상한으로 계산된 경우 (2026-12-10.19) — 시트에서 바로 구분되게.
+    if (est.conservative === true && maxMan > 0) {
+      noteText += (noteText ? " · " : "") + "환급액 보수적 기준(납부세액 미확인)";
+    }
     noteText = carryText + (noteText ? " · " + noteText : "");
 
     return {
@@ -2231,6 +2235,16 @@
       refundTone = "#fbbf24";
     }
 
+    // 납부세액이 확인되지 않은 조회는 보수적 상한만 보여 준다 — 그 사실을 금액 옆에 명시한다.
+    // (2026-12-10.19: 공제 항목만으로 수천만 원이 찍혀 기대를 과장하던 문제)
+    const estPaidTotal = est.basis && est.basis.taxPaidTotal != null
+      ? Number(est.basis.taxPaidTotal)
+      : Number((data.data && data.data.taxPaidTotal) || 0);
+    const estConservative = est.conservative === true || (maxMan > 0 && !(estPaidTotal > 0));
+    const estNotice = maxMan > 0 && estConservative
+      ? est.notice || "납부세액 미확인으로 보수적 최소 기준을 반영했습니다(실제 납부세액 확인 후 변동)."
+      : "";
+
     // 이월세액(이월결손금·이월세액공제·결손금 소급공제) — 워커가 신고도움 응답에서 판단해 내려준다.
     const carry = (data && data.data && data.data.carryoverTax) || (data && data.carryoverTax) || {};
     const carryAmt = Number(carry.amount || 0);
@@ -2256,6 +2270,7 @@
         <div style="font-size:21px;font-weight:800;letter-spacing:-0.02em;color:${refundTone};">${esc(refundLine)}</div>
         <div style="font-size:13px;color:#bfdbfe;margin-top:12px;margin-bottom:2px;">이월세액</div>
         <div style="font-size:17px;font-weight:800;color:${carryTone};">${esc(carryLine)}</div>
+        ${estNotice ? `<div style="font-size:12px;color:#fde68a;margin-top:10px;line-height:1.6;">※ ${esc(estNotice)}</div>` : ""}
         <div style="font-size:12px;color:#cbd5e1;margin-top:10px;line-height:1.6;">예상 구간은 최근 5년 신고·납부 자료 기준 추정값이며, 최종 환급 여부는 세무사 검토로 확정됩니다.</div>
       </div>
       <div style="font-size:13px;color:var(--muted);margin-top:12px;line-height:1.65;">
