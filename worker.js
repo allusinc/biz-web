@@ -2260,7 +2260,7 @@ function isTokenExpired(res) {
  */
 const AUTH_PENDING_RE = /토큰 검증 실패|토큰이 유효하지|인증이 완료되지|인증을 완료하지|인증 미완료|미승인|승인이 확인되지|승인 대기|인증 대기|인증 진행|진행 중|인증을 진행할 수 없습니다|로그인 요청이 실패|서명 대기|서명을 기다|응답이 없|응답을 기다|요청을 기다|아직 인증/;
 
-/** 명백한 거절·점검이해 문구 — 이 경우에는 '대기'가 아니라 사유를 보여 주고 폴링을 멈춘다. */
+/** 명백한 거절·점검 문구 — 이 경우에는 '대기'가 아니라 사유를 보여 주고 폴링을 멈춘다. */
 const AUTH_REJECT_RE = /유효\s*시간.*(만료|지났|초과)|만료되었|사업장(이|은)?\s*(존재하지|없)|등록된 사업장이 없|가입되어 있지 않|가입되지 않|등록되어 있지 않|일치하지 않|명의가 다릅|야간\s*(점검|서|작업)|서비스\s*점검|점검\s*(중|시간)|이용이\s*제한|사용이\s*제한|요청이\s*취소|인증이\s*취소|승인이\s*거절|거절되었|처리할 수 없습니다/;
 
 /** 간편인증 요청 후 이 시간 안의 토큰 오류는 "아직 승인 전"으로 본다(사용자가 앱에서 승인하는 시간). */
@@ -2496,8 +2496,8 @@ export default {
           biz_status: true,
           hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
           hometax_logincheck_shapes: "object:number>flat:number>object:alias>object:both", // 2026-12-10.13: 규격 거부(0P)면 다음 모양
-          hometax_cellphone_alias: "alias>number>both" // 2026-12-10.11: 사업장목록 휴대폰 필드 순차 확인
-          ,carryover_tax: true,             // 2026-12-10.13: 신고도움 응답에서 이월세액 있음/없음/확인필요
+          hometax_cellphone_alias: "alias>number>both", // 2026-12-10.11: 사업장목록 휴대폰 필드 순차 확인
+          carryover_tax: true,              // 2026-12-10.13: 신고도움 응답에서 이월세액 있음/없음/확인필요
           hometax_bizlist_empty_retry: true, // 2026-12-10.11: 사업장목록 OK+0행이면 필드 별칭 바꿔 1회 더
           hometax_dates_plain: true,        // StartDate/EndDate 평문 + 실패 시 암호문 대체 재시도
           hometax_date_range: "yearly-365", // 2026-12-10.11: 연도별(365일 이내·윤년 366일 차단)
