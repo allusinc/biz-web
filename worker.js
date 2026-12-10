@@ -179,6 +179,15 @@
  *    `.14` 에서 실제로 의미 있었던 것(승인 전 데이터 호출 금지 대신 uternaat32 로 확인,
  *    2단계 판정 보수화·코드 노출)만 남긴다.
  *
+ *  🚨 2026-12-10.16 긴급 수정 — 2단계 LoginCheck 중복 호출
+ *    실측(22:29:14 인증요청 → 22:29:22 /status → 22:29:24 /check, 틸코 포인트 사용내역 + IMG_0176):
+ *      · 22:29:22 /api/comwel/status : LoginCheck 1회(20P) → `authenticated: true` **승인 통과**.
+ *      · 22:29:24 /api/comwel/check  : 내부에서 LoginCheck 를 **한 번 더**(20P) 불렀고, 그 두 번째
+ *        호출이 같은 토큰을 pending 으로 돌려줘 SelectGeunrojaGyIryeok 을 부르지 못하고 멈췄다.
+ *    → 프론트가 승인을 확인하고 이어서 부르는 /check 는 `skipLoginCheck: true` 로 오면
+ *      LoginCheck 없이 곧바로 데이터 조회로 간다(수동 버튼 직접 호출만 LoginCheck).
+ *      skipLoginCheck 데이터 호출이 미인증/토큰 오류를 내면 그 오류를 그대로 반환한다.
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -195,7 +204,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.15-biz";
+const WORKER_VERSION = "2026-12-10.16-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -2623,7 +2632,8 @@ export default {
           hometax_vat_return: true,         // 부가세 신고서 공급가액(stasAmt) → 연도별 매출 근거
           hometax_amount_keys: ["TotaAmt", "ogntxSbtrPmtTxamt", "totaTrsAmt", "stasAmt"],
           comwel_payroll_years: YEARS_BACK, // 보수총액 신고내역 보험년도별 조회(빈 2년 연속이면 중단)
-          comwel_employee_distinct: true    // 5년 합산 중복 제거 + 대표자 본인 제외
+          comwel_employee_distinct: true,   // 5년 합산 중복 제거 + 대표자 본인 제외
+          comwel_check_skip_logincheck: true // 2026-12-10.16: /check 의 skipLoginCheck — LoginCheck 중복 호출 제거
         }
       });
     }
@@ -3139,26 +3149,34 @@ export default {
         const bosuExplicit = { GwanriNo: gwanriNo };
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
-        const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const { approved, expired, pending, reason, elapsed, detail: loginDetail } = comwelLoginVerdict(login, { authAt: body.authAt });
-        if (!approved) {
-          return json({
-            ok: false,
-            authenticated: false,
-            pending,
-            expired,
-            retry: expired,
-            status: login.Status || null,
-            errorCode: login.ErrorCode ?? null,
-            elapsedMs: elapsed,
-            message: expired
-              ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청한 뒤 승인해 주세요."
-              : pending
-              ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
-              : reason || "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
-            detail: expired ? null : (reason || loginDetail),
-            diagnostics: tilkoDiag(login)
-          });
+        //    ⚠ 2026-12-10.16 긴급 수정: 프론트가 /api/comwel/status 로 방금 승인(authenticated:true)을
+        //    확인하고 이어서 부르는 경우(skipLoginCheck:true)에는 LoginCheck 를 **다시 부르지 않는다**.
+        //    실측(22:29:22 승인 통과 → 22:29:24 /check): 승인 2초 뒤의 두 번째 LoginCheck 가 같은 토큰을
+        //    pending 으로 돌려주며 데이터 조회를 통째로 막고 20P 를 더 썼다.
+        //    수동 버튼처럼 프론트가 이 엔드포인트를 직접 부를 때(skipLoginCheck 없음)만 승인 확인을 한다.
+        const skipLoginCheck = body.skipLoginCheck === true;
+        if (!skipLoginCheck) {
+          const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
+          const verdict = comwelLoginVerdict(login, { authAt: body.authAt });
+          if (!verdict.approved) {
+            return json({
+              ok: false,
+              authenticated: false,
+              pending: verdict.pending,
+              expired: verdict.expired,
+              retry: verdict.expired,
+              status: login.Status || null,
+              errorCode: login.ErrorCode ?? null,
+              elapsedMs: verdict.elapsed,
+              message: verdict.expired
+                ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청한 뒤 승인해 주세요."
+                : verdict.pending
+                ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
+                : verdict.reason || "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
+              detail: verdict.expired ? null : (verdict.reason || verdict.detail),
+              diagnostics: tilkoDiag(login)
+            });
+          }
         }
 
         // 2) 근로자 고용정보 현황 (100P)
@@ -3227,6 +3245,25 @@ export default {
         );
 
         if (isAuthPending(worker) || isAuthPending(payroll)) {
+          if (skipLoginCheck) {
+            // 승인 확인은 /api/comwel/status 에서 이미 끝났다. 여기서 재조회(100P×2)를 반복하지 않고
+            // 토큰/미인증 오류를 그대로 전달해 "인증은 완료·조회 지연" 안내로 넘긴다(추가 과금 없음).
+            return json({
+              ok: false,
+              authenticated: true,
+              pending: false,
+              code: "COMWEL_DATA_AUTH_PENDING",
+              message: "고용·산재토탈 인증은 완료됐지만 근로자 내역 조회가 지연되고 있습니다. 담당 세무사가 직접 확인합니다.",
+              detail: comwelFailReason(worker) || comwelFailReason(payroll),
+              errorCodes: comwelFailureCodes(worker, payroll),
+              loginCheckSkipped: true,
+              diagnostics: {
+                workers: tilkoDiag(worker),
+                payroll: tilkoDiag(payroll),
+                request: { bizNo, skipLoginCheck, gwanriNoPlain: gwanriNo }
+              }
+            });
+          }
           return json({
             ok: false,
             authenticated: false,
@@ -3279,6 +3316,7 @@ export default {
           staffName,
           employeeCount,
           employeeSummary,
+          loginCheckSkipped: skipLoginCheck,
           workers: {
             rows: workerRows.slice(0, 300),
             count: workerRows.length,

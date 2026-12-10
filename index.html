@@ -2513,7 +2513,8 @@
       if (data.authenticated) {
         setComwel({ state: "waiting", note: "승인 확인 완료 · 근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
         comwelCheckRetry = 0;
-        await checkComwelData(false, { approved: true });
+        // /status 가 LoginCheck(20P)로 이미 승인을 확정했다 → /check 는 LoginCheck 를 다시 부르지 않는다.
+        await checkComwelData(false, { approved: true, skipLoginCheck: true });
         return;
       }
       // 토큰이 만료·무효면 계속 기다려도 풀리지 않으므로 다시 요청하도록 안내한다.
@@ -2575,13 +2576,11 @@
   async function checkComwelData(manual, opts) {
     if (!comwelSession || !lastLiveData) return;
     if (comwelChecking) return;
-    // /check 도 내부에서 LoginCheck(20P)를 부르므로 같은 예산에서 차감한다.
-    // 단, 방금 승인이 확인되어 이어지는 1회(opts.approved)는 예산이 딱 떨어졌어도 허용한다 —
-    // 승인까지 해 놓고 "확인 횟수를 다 쒼습니다"로 끝나면 안 된다.
     const approvedRun = Boolean(opts && opts.approved);
-    const spent = comwelSpendCheck(Boolean(manual));
-    if (!spent && approvedRun) comwelPollCount += 1;   // 초과분 1회만 허용(회계상 기록)
-    if (!spent && !approvedRun) {
+    // 승인은 /api/comwel/status 가 LoginCheck(20P)로 이미 확인했다. 그 직후의 내역 조회는
+    // 승인 확인 호출이 아니므로 예산(=승인 확인 횟수)을 또 차감하지 않는다(2026-12-10.16).
+    // 수동 버튼(/check 직접 호출)만 예산에서 차감한다 — 그때는 /check 가 LoginCheck 를 부른다.
+    if (!approvedRun && !comwelSpendCheck(Boolean(manual))) {
       setComwel({
         state: "waiting",
         showCheck: false,
@@ -2594,17 +2593,19 @@
     comwelRetryPending = false;
     const token = ++comwelCheckToken;
     try {
-      await checkComwelDataRun(manual);
+      await checkComwelDataRun(manual, opts);
     } finally {
       if (token === comwelCheckToken) comwelChecking = false;
     }
   }
 
-  async function checkComwelDataRun(manual) {
+  async function checkComwelDataRun(manual, opts) {
     if (!comwelSession || !lastLiveData) return;
     clearTimeout(comwelPollTimer);
     comwelPollTimer = null;
     const epoch = comwelEpoch;
+    // 승인을 /status 에서 이미 확인한 회차는 서버에 skipLoginCheck 를 넘겨 LoginCheck 중복(20P·미승인 오판)을 없앤다.
+    const skipLoginCheck = Boolean(opts && opts.skipLoginCheck);
     if (manual) comwelCheckRetry = 0;   // 버튼은 새 확인 시도로 본다(재확인 3회를 다시 준다)
     setComwel({ state: "waiting", note: "근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
     try {
@@ -2621,7 +2622,11 @@
       const res = await fetch("/api/comwel/check", {
         method: "POST",
         headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify(Object.assign({}, comwelSession, { bizNo: bizNo, staffCode: staffCodeValue() }))
+        body: JSON.stringify(Object.assign({}, comwelSession, {
+          bizNo: bizNo,
+          staffCode: staffCodeValue(),
+          skipLoginCheck: skipLoginCheck
+        }))
       });
       const data = await res.json();
       if (epoch !== comwelEpoch) return;   // 새 인증 요청이 들어왔으면 이 응답은 버린다
@@ -2635,23 +2640,11 @@
           });
           return;
         }
-        // 승인 전 확인 자체가 실패한 경우(인증 거절·점검·취소 등) — 사유·코드를 보여 주고 멈춘다.
-        // (예전에는 이 경우까지 "스마트폰 인증은 완료됐습니다"로 보여 원인을 가렸다.)
-        if (data.authenticated === false) {
-          const why = comwelKoMessage(data.message, "");
-          setComwel({
-            state: "waiting",
-            showCheck: false,   // 더 이상 자동 확인하지 않는다 — "자동 확인 중" 문구를 남기지 않는다
-            showAuth: true,
-            note:
-              (why
-                ? '<span>' + esc(why) + "</span>"
-                : "<span>고용·산재토탈 인증 상태를 확인하지 못했습니다. 담당 세무사가 직접 확인합니다.</span>") +
-              comwelDetailLine(data.detail, why)
-          });
-          return;
-        }
-        if (data.pending) {
+        // ⚠ 2026-12-10.16 버그 수정: 서버의 /check 는 미승인을
+        //   `{ ok:false, authenticated:false, pending:true }` 로 내려준다. 예전에는
+        //   `authenticated === false` 가지가 pending 보다 앞에 있어 재확인 로직을 못 타고
+        //   곧바로 "승인되지 않았습니다"로 멈췄다(IMG_0176 실측). pending 을 먼저 본다.
+        if (data.pending && !skipLoginCheck) {
           // 폰 승인 직후엔 공단 서버 반영까지 2~5초 시차가 있다. 한 번 미승인이라고 바로
           // 멈추지 않고 짧은 간격으로 더 확인한 뒤에만 안내를 띄운다(같은 예산에서 차감).
           if (comwelCheckRetry < COMWEL_CHECK_RETRY_MAX) {
@@ -2684,6 +2677,22 @@
               comwelDetailLine(data.detail, "")
           });
           if (canAutoResume) scheduleComwelPoll(COMWEL_POLL_INTERVAL);
+          return;
+        }
+        // 승인 전 확인 자체가 실패한 경우(인증 거절·점검·취소 등) — 사유·코드를 보여 주고 멈춘다.
+        // (예전에는 이 경우까지 "스마트폰 인증은 완료됐습니다"로 보여 원인을 가렸다.)
+        if (data.authenticated === false) {
+          const why = comwelKoMessage(data.message, "");
+          setComwel({
+            state: "waiting",
+            showCheck: false,   // 더 이상 자동 확인하지 않는다 — "자동 확인 중" 문구를 남기지 않는다
+            showAuth: true,
+            note:
+              (why
+                ? '<span>' + esc(why) + "</span>"
+                : "<span>고용·산재토탈 인증 상태를 확인하지 못했습니다. 담당 세무사가 직접 확인합니다.</span>") +
+              comwelDetailLine(data.detail, why)
+          });
           return;
         }
         // 승인은 끝났는데 공단 데이터 조회만 실패한 경우(예: 7701001). 여기서 "승인 대기" 화면을
