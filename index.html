@@ -916,6 +916,7 @@
       <input type="password" id="liveStaffCode" autocomplete="off" placeholder="담당자에게 받은 코드" oninput="onStaffCodeInput(this)" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;letter-spacing:1px;" />
       <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.6;">
         담당자 코드를 입력해야만 조회가 진행됩니다. 코드가 없으면 조회를 시작할 수 없습니다.
+        <span id="liveStaffNameHint" style="color:var(--green);font-weight:700;"></span>
       </div>
     </div>
 
@@ -1565,7 +1566,7 @@
       has_employees: stage === "요청"
         ? "간편인증 요청"
         : (workers ? workers : "홈택스 조회 완료"),
-      ref_code: "",
+      ref_code: liveStaffName || "",
       ...fields
     };
     try {
@@ -1653,6 +1654,7 @@
 
   /** 담당자 코드 — 입력값만 메모리에 둔다(저장하지 않는다) */
   let liveStaffCode = "";
+  let liveStaffName = ""; // 서버가 코드를 확인해 돌려준 담당자명(박준원/이정재)
   function staffCodeValue() {
     const el = document.getElementById("liveStaffCode");
     return String((el && el.value) || liveStaffCode || "").trim();
@@ -1722,6 +1724,10 @@
       if (!json.ok || !json.auth) {
         throw new Error(json.targetMessage || json.message || "간편인증 요청에 실패했습니다.");
       }
+      // 담당자 코드가 서버에서 확인됐다 — 매핑된 담당자명을 신청 폼·시트에 그대로 쓴다.
+      liveStaffName = String(json.staffName || liveStaffName || "").trim();
+      const staffHint = document.getElementById("liveStaffNameHint");
+      if (staffHint && liveStaffName) staffHint.textContent = "· 담당자 " + liveStaffName + "님으로 확인됐습니다.";
       liveSession = {
         authType: liveAuthType,
         userName,
@@ -2549,8 +2555,9 @@
       document.getElementById("ownerName").value = liveSession.userName;
       document.getElementById("phone").value = formatPhone(liveSession.phone);
     }
-    // 담당자 칸은 늘 비워 둔다 — 간편인증으로 받은 주민번호 같은 개인정보를 여기 채우지 않는다(기본값 000).
-    document.getElementById("refCode").value = "";
+    // 담당자 칸은 간편인증으로 받은 개인정보를 채우지 않는다. 다만 담당자 코드로 확인된
+    // 담당자명(박준원/이정재)은 그대로 넣는다(코드 없이 들어온 경우는 빈 칸).
+    document.getElementById("refCode").value = liveStaffName || "";
     // 상호를 확인하지 못해 "사업자번호 000-00-00000" 으로 표시된 경우 상호 칸은 비워 둔다.
     if (bizName && bizName !== "(상호 미확인)" && !/^사업자번호\s/.test(bizName)) document.getElementById("bizName").value = bizName;
     if (bizNo && bizNo !== "-") document.getElementById("bizNo").value = fmtBizNo(bizNo);

@@ -161,12 +161,15 @@ const WORKER_VERSION = "2026-12-10.11-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
-/*  틸코 포인트는 간편인증 요청·조회 4개 엔드포인트에서 나간다.         */
+/*  틸코 포인트는 간편인증 요청·조회 엔드포인트에서 나간다.           */
 /*  아무나 주소만 알아도 우리 포인트로 조회할 수 있으면 안 되므로,      */
 /*  유효한 담당자 코드가 있을 때만 틸코를 부른다(불일치·누락 = 0건).   */
-/*  값은 Cloudflare Secret `STAFF_CODE` 로 넣는다(없으면 아래 상수).     */
+/*  · 대소문자 무관(GN9001 = gn9001). 코드는 여기서만 관리한다.          */
 /* ------------------------------------------------------------------ */
-const STAFF_CODE_FALLBACK = "";
+const STAFF_CODES = {
+  gn9001: "박준원",
+  gn9002: "이정재"
+};
 const STAFF_GATED_PATHS = [
   "/api/hometax/auth",
   "/api/hometax/check",
@@ -175,8 +178,11 @@ const STAFF_GATED_PATHS = [
   "/api/comwel/check"
 ];
 
-function staffCodeExpected(env) {
-  return String((env && env.STAFF_CODE) || STAFF_CODE_FALLBACK || "").trim();
+/** 담당자 코드 → 담당자명(대소문자 무관). 없으면 "" */
+function staffNameFor(code) {
+  const c = String(code || "").trim().toLowerCase();
+  if (!c) return "";
+  return Object.prototype.hasOwnProperty.call(STAFF_CODES, c) ? STAFF_CODES[c] : "";
 }
 
 /** 헤더(X-Staff-Code) → 본문(staffCode) 순으로 담당자 코드를 꺼낸다 */
@@ -192,32 +198,42 @@ async function staffCodeFromRequest(request) {
   }
 }
 
+/** 성공: { ok: true, staffName } / 실패: { ok: false, response } */
 async function staffGate(request, env) {
-  const expected = staffCodeExpected(env);
-  if (!expected) {
-    return json(
-      {
-        ok: false,
-        code: "STAFF_CODE_NOT_CONFIGURED",
-        message: "담당자 코드가 설정되지 않아 조회를 시작할 수 없습니다. 관리자에게 문의해 주세요."
-      },
-      503
-    );
+  if (!Object.keys(STAFF_CODES).length) {
+    return {
+      ok: false,
+      response: json(
+        {
+          ok: false,
+          code: "STAFF_CODE_NOT_CONFIGURED",
+          message: "담당자 코드가 설정되지 않아 조회를 시작할 수 없습니다. 관리자에게 문의해 주세요."
+        },
+        503
+      )
+    };
   }
   const given = await staffCodeFromRequest(request);
   if (!given) {
-    return json(
-      { ok: false, code: "STAFF_CODE_REQUIRED", message: "담당자 코드를 입력해 주세요. 담당자 코드가 있어야 조회(간편인증)가 진행됩니다." },
-      403
-    );
+    return {
+      ok: false,
+      response: json(
+        { ok: false, code: "STAFF_CODE_REQUIRED", message: "담당자 코드를 입력해 주세요. 담당자 코드가 있어야 조회(간편인증)가 진행됩니다." },
+        403
+      )
+    };
   }
-  if (given !== expected) {
-    return json(
-      { ok: false, code: "STAFF_CODE_INVALID", message: "담당자 코드가 올바르지 않습니다. 코드를 확인한 뒤 다시 시도해 주세요." },
-      403
-    );
+  const staffName = staffNameFor(given);
+  if (!staffName) {
+    return {
+      ok: false,
+      response: json(
+        { ok: false, code: "STAFF_CODE_INVALID", message: "담당자 코드가 올바르지 않습니다. 코드를 확인한 뒤 다시 시도해 주세요." },
+        403
+      )
+    };
   }
-  return null;
+  return { ok: true, staffName };
 }
 
 function json(data, status = 200) {
@@ -2263,16 +2279,20 @@ export default {
     }
 
     // 담당자 코드 게이트 — 틸코 포인트가 나가는 요청은 코드가 맞을 때만 통과한다.
+    // 통과하면 매핑된 담당자명(박준원/이정재)을 응답에 함께 내려 시트 '추천코드'에 쓰게 한다.
+    let staffName = "";
     if (request.method === "POST" && STAFF_GATED_PATHS.includes(url.pathname)) {
-      const denied = await staffGate(request, env);
-      if (denied) return denied;
+      const gate = await staffGate(request, env);
+      if (!gate.ok) return gate.response;
+      staffName = gate.staffName;
     }
 
     if (url.pathname === "/api/health") {
       return json({
         ok: true,
         tilko_configured: Boolean(env.TILKO_API_KEY),
-        staff_code_configured: Boolean(staffCodeExpected(env)),
+        staff_code_configured: Object.keys(STAFF_CODES).length > 0,
+        staff_code_count: Object.keys(STAFF_CODES).length,
         version: WORKER_VERSION,
         features: {
           flow: "v1.0(hometax)+v2.0(comwel)",
@@ -2336,6 +2356,7 @@ export default {
         const ok = result.Status === "OK" && Boolean(auth && auth.Token);
         return json({
           ok,
+          staffName,
           status: result.Status,
           errorCode: result.ErrorCode,
           message: ok
@@ -2512,6 +2533,7 @@ export default {
           return json({
             ok: false,
             authenticated: true,
+            staffName,
             message: "홈택스 사업장 목록을 자동으로 가져오지 못했습니다. 사업자등록번호를 직접 입력하고 다시 조회해 주세요."
           });
         }
@@ -2570,6 +2592,7 @@ export default {
         return json({
           ok: true,
           authenticated: true,
+          staffName,
           bizSummary,
           bizSource,
           bizStatus,
@@ -2632,6 +2655,7 @@ export default {
         const ok = result.Status === "OK" && Boolean(auth && auth.Token);
         return json({
           ok,
+          staffName,
           status: result.Status,
           errorCode: result.ErrorCode,
           message: ok
@@ -2700,6 +2724,7 @@ export default {
           return json({
             ok: false,
             authenticated: false,
+            staffName,
             code: "MISSING_BUSINESS_NUMBER",
             message: "사업자등록번호를 확인할 수 없어 고용·산재토탈 조회를 진행하지 않았습니다."
           }, 400);
@@ -2858,6 +2883,7 @@ export default {
         return json({
           ok: true,
           authenticated: true,
+          staffName,
           employeeCount,
           employeeSummary,
           workers: {
