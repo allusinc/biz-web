@@ -804,8 +804,7 @@ function yearOfRow(map, keys) {
   return { byYear, key, orphan };
 }
 
-/** 한 해 단위 호출의 결과에서 다른 해 행을 걸러낸다(날짜가 없으면 그대로 둔다) */
-function filterByYear(rows, dateKeys, year) {
+/** 한 해 단위 호출의 결과에서 다른 해 행을 걸러낸다(날짜가 없으면 그대로 둔다) */function filterByYear(rows, dateKeys, year) {
   if (!Array.isArray(rows) || !rows.length) return rows || [];
   let dated = 0;
   const years = rows.map((r) => {
@@ -815,6 +814,33 @@ function filterByYear(rows, dateKeys, year) {
   });
   if (!dated) return rows;
   return rows.filter((r, i) => years[i] === null || years[i] === year);
+}
+
+/**
+ * 같은 과세기간에 신고서가 여러 장(정기 + 수정·경정신고)이면 '가장 나중에 접수된 행'만 남긴다.
+ * 전부 더하면 수정신고분이 두 번 잡혀 매출이 부풀려진다.
+ */
+function keepLatestPerPeriod(rows, periodKeys, dateKeys) {
+  if (!Array.isArray(rows) || rows.length < 2) return rows || [];
+  const best = new Map();
+  let seq = 0;
+  for (const row of rows) {
+    const m = lowerMap(row);
+    let key = "";
+    for (const k of periodKeys) {
+      const v = m[String(k).toLowerCase()];
+      if (v !== undefined && v !== null && v !== "") key += String(v) + "|";
+    }
+    if (!key) key = "__row" + seq++;
+    let stamp = "";
+    for (const k of dateKeys) {
+      const v = m[String(k).toLowerCase()];
+      if (v !== undefined && v !== null && v !== "") stamp = String(v);
+    }
+    const prev = best.get(key);
+    if (!prev || stamp >= prev.stamp) best.set(key, { stamp, row });
+  }
+  return [...best.values()].map((x) => x.row);
 }
 
 /** 응답 트리 어디에 있든 해당 이름의 노드를 찾는다(SessionMap·bmanIcmKndInqrList 등) */
@@ -1149,7 +1175,9 @@ async function collectHometax(session, body, bizNo, opts = {}) {
 
   // 부가세 신고서: 행의 stasAmt = 공급가액(과세표준). 음식점·소매업처럼 카드·배달 매출이
   // 대부분이라 전자세금계산서가 없는 업종은 이 값이 사실상 유일한 연매출 근거다.
-  const vatRows = findArray(resOf("vatReturn")) || [];
+  const vatRowsRaw = findArray(resOf("vatReturn")) || [];
+  // 정기·수정신고가 같이 오면 과세기간별로 마지막 접수분만 남긴다.
+  const vatRows = keepLatestPerPeriod(vatRowsRaw, ["txnrmStrtDt", "txnrmEndDt", "stmnKndCd", "itrfCd"], ["frsRgtDtm", "rtnDt", "sbmsYm"]);
   const vatByYear = sumByYear(vatRows, VAT_BASE_KEYS, ["txnrmStrtDt", "txnrmEndDt", "rtnDt", "sbmsYm"]);
 
   const yearRows = years.map((y) => {
