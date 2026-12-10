@@ -863,6 +863,31 @@ function yearOfRow(map, keys) {
 }
 
 /**
+ * 창(연도)별로 받은 행을 그 해로 귀속해 합산한다.
+ * 날짜 필드가 비어 있는 행이 섞여도(예: 납부서의 rtnDt 누락) 창의 연도로 계산한다.
+ */
+function sumWindowsByYear(group, amountKeys, dateKeys) {
+  const byYear = new Map();
+  if (!group || !(group.rowsByYear instanceof Map)) {
+    const rows = findArray(group && group.res) || [];
+    const one = sumByYear(rows, amountKeys, dateKeys);
+    return one;
+  }
+  let key = null;
+  for (const [year, rows] of group.rowsByYear) {
+    const { key: k, maps } = amountKeyOf(rows, amountKeys);
+    if (k) key = key || k;
+    if (!k) continue;
+    for (const m of maps) {
+      const y = yearOfRow(m, dateKeys) || year;
+      const v = toNum(m[k]) || 0;
+      byYear.set(y, (byYear.get(y) || 0) + v);
+    }
+  }
+  return { byYear, key, orphan: 0 };
+}
+
+/**
  * 같은 과세기간에 신고서가 여러 장(정기 + 수정·경정신고)이면 '가장 나중에 접수된 행'만 남긴다.
  * 전부 더하면 수정신고분이 두 번 잡혀 매출이 부풀려진다.
  */
@@ -1084,6 +1109,7 @@ async function runHometaxGroup(session, body, bizEnc, group) {
   let sameFailStreak = 0;
   const windows = [];
   const rows = [];
+  const rowsByYear = new Map(); // 창(연도)별 행 — 날짜 필드가 없는 행도 그 해로 귀속한다
   let firstOkRes = null;
   let lastFail = null;
   let authFail = false;
@@ -1121,7 +1147,9 @@ async function runHometaxGroup(session, body, bizEnc, group) {
     });
     if (out.ok) {
       firstOkRes = firstOkRes || out.res;
-      rows.push(...rowsOf(out.res));
+      const got = rowsOf(out.res);
+      rows.push(...got);
+      rowsByYear.set(year, [...(rowsByYear.get(year) || []), ...got]);
     } else {
       lastFail = lastFail || out.res;
       if (out.authFail) {
@@ -1139,8 +1167,9 @@ async function runHometaxGroup(session, body, bizEnc, group) {
   }
 
   const merged = dedupeRows(rows);
+  for (const [y, rs] of [...rowsByYear]) rowsByYear.set(y, dedupeRows(rs));
   if (firstOkRes) {
-    return { group, res: { Status: "OK", Result: merged }, raw: firstOkRes, ok: true, rows: merged.length, sampleKeys: firstKeysOf(merged), windows, calls, partial };
+    return { group, res: { Status: "OK", Result: merged }, raw: firstOkRes, ok: true, rows: merged.length, sampleKeys: firstKeysOf(merged), windows, calls, partial, rowsByYear };
   }
 
   // 모든 기간이 거부됐다 → 날짜를 빼고 1회(예전에 확실히 동작하던 방식).
@@ -1281,7 +1310,7 @@ function isRetryable(res) {
 function buildHometaxNotes(diagnostics, { nowYear }) {
   const notes = [];
   const hard = diagnostics.filter((d) => !d.ok && !d.optional && !d.skipped && !d.empty);
-  const skipped = diagnostics.filter((d) => d.skipped);
+  const skipped = diagnostics.filter((d) => d.skipped && !/한도/.test(String(d.message || "")));
   const emptyData = diagnostics.filter((d) => d.empty);
 
   if (emptyData.length) {
@@ -1374,12 +1403,14 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   const resOf = (k) => byKey[k]?.res || null;
   /** 기간별 응답을 합치기 전의 첫 성공 응답(첨부 PDF 목록이 여기에 있다) */
   const rawOf = (k) => byKey[k]?.raw || null;
+  /** 그 해 창에서 받은 행 (없으면 빈 배열) */
+  const rowsOfYear = (k, y) => (byKey[k]?.rowsByYear instanceof Map ? byKey[k].rowsByYear.get(y) || [] : []);
 
   // 현금영수증·부가세 신고서는 5년치를 한 번에 받아 날짜 필드로 연도를 나눈다.
   const cashSalesRows = findArray(resOf("cashSales")) || [];
   const cashPurchaseRows = findArray(resOf("cashPurchase")) || [];
-  const cashSalesByYear = sumByYear(cashSalesRows, CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
-  const cashPurchaseByYear = sumByYear(cashPurchaseRows, CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
+  const cashSalesByYear = sumWindowsByYear(byKey["cashSales"], CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
+  const cashPurchaseByYear = sumWindowsByYear(byKey["cashPurchase"], CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
   const cashSalesTotal = sumByKey(cashSalesRows, CASH_AMT_KEYS);
   const cashPurchaseTotal = sumByKey(cashPurchaseRows, CASH_AMT_KEYS);
 
@@ -1388,12 +1419,12 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   const vatRowsRaw = findArray(resOf("vatReturn")) || [];
   // 정기·수정신고가 같이 오면 과세기간별로 마지막 접수분만 남긴다.
   const vatRows = keepLatestPerPeriod(vatRowsRaw, ["txnrmStrtDt", "txnrmEndDt", "stmnKndCd", "itrfCd"], ["frsRgtDtm", "rtnDt", "sbmsYm"]);
-  const vatByYear = sumByYear(vatRows, VAT_BASE_KEYS, ["txnrmStrtDt", "txnrmEndDt", "rtnDt", "sbmsYm"]);
+  const vatByYear = sumWindowsByYear(byKey["vatReturn"], VAT_BASE_KEYS, ["txnrmStrtDt", "txnrmEndDt", "rtnDt", "sbmsYm"]);
 
   const yearRows = years.map((y) => {
     const row = emptyYear(y);
-    const sRows = filterByYear(findArray(resOf("sales")) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
-    const pRows = filterByYear(findArray(resOf("purchase")) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const sRows = filterByYear(rowsOfYear(byKey["sales"], y), ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const pRows = filterByYear(rowsOfYear(byKey["purchase"], y), ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
     const sSum = sumByKey(sRows, ETAX_AMT_KEYS);
     const pSum = sumByKey(pRows, ETAX_AMT_KEYS);
     row.salesCount = sRows.length;
@@ -1435,7 +1466,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     const res = resOf(key);
     const rows = findArray(res) || [];
     const paid = sumByKey(rows, NAPBU_AMT_KEYS);
-    const byYear = sumByYear(rows, NAPBU_AMT_KEYS, ["rtnDt", "sbmsYm", "txnrmStrtDt", "pymnYm"]);
+    const byYear = sumWindowsByYear(byKey[key], NAPBU_AMT_KEYS, ["rtnDt", "sbmsYm", "txnrmStrtDt", "pymnYm"]);
     taxDocs[key] = {
       label,
       status: res?.Status || null,
