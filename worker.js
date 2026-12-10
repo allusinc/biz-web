@@ -52,6 +52,25 @@
  *      (2026-12-09 17:32 틸코 포인트 로그: 고용산재 인증요청 100P만 있고 로그인 체크 0건).
  *      → Auth 객체·데이터 필드를 전부 AES 암호화해서 보낸다.
  *
+ *  ✅ 2026-12-10 실측 확정 (api.tilko.net 직접 프로브, work/tilko/probe8.py·probe9.py)
+ *    - SelectGeunrojaGyIryeok / SelectBosuJeopsuList 의 최상위 `BusinessNumber` 는
+ *      **AES 암호문**이어야 한다(문서 표기: "암호화 후 BASE64 인코딩").
+ *        · 평문 "2141094969"        → HTTP 500 "An error has occurred."  (포인트 차감 없음)
+ *        · AES 암호문                → HTTP 200, 정상 응답 경로(과금 없음)
+ *      평문 때문에 12-10 12:13 사용자 실테스트의 두 데이터 호출이 모두 실패했다(포인트 로그에
+ *      SelectGeunrojaGyIryeok/SelectBosuJeopsuList 차감 0건, 500 만 발생).
+ *    - `UserGroupFlag`·`IndividualFlag`·`BoheomFg`·`GyStatusCd`·`BoheomYear` 는 평문이 정상.
+ *      (평문으로 보내도 500 이 나지 않는 것을 확인)
+ *    - `GwanriNo`(법인) 도 같은 이유로 암호화해서 보낸다.
+ *    - 가짜 토큰으로는 데이터 API 가 7701001(`일시적인 장애…`)까지만 응답해 실제 데이터 수신은
+ *      실계정 승인 1회로만 확정된다(LoginCheck 는 가짜 토큰에도 8801009/OACX_TOKEN_ERROR).
+ *
+ *  ⚠ 2026-12-10 폴링 판정 보강
+ *    - 간편인증 앱에서 승인하기 전에는 LoginCheck 가 `토큰 검증 실패`(OACX_TOKEN_ERROR)를 돌려준다.
+ *      이걸 곧바로 `expired`로 분류하면 첫 폴링(12초)에서 "인증이 안 됐다"로 멈춘다.
+ *      → 인증 요청 시각(authAt)을 받아 3분(COMWEL_TOKEN_GRACE_MS) 안의 토큰 오류는 `pending`으로 본다.
+ *      → 명백한 거절·만료 문구(AUTH_REJECT_RE)는 그대로 사유를 보여 준다.
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -66,7 +85,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.2-biz";
+const WORKER_VERSION = "2026-12-10.3-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1088,10 +1107,17 @@ function plainFields(obj) {
 }
 
 /**
- * v2.0 공통 요청 본문: Auth(신원 암호화 + 토큰 평문) + 최상위 조건 필드(평문).
- * extraPlain 은 최상위로, Auth 객체에는 신원·토큰만 둔다.
+ * v2.0 공통 요청 본문: Auth(신원 암호화 + 토큰 평문) + 최상위 조건 필드.
+ *
+ * ⚠ 2026-12-10 실측 정정: 최상위 `BusinessNumber`·`GwanriNo` 는 **AES 암호문**이어야 한다.
+ *   평문 사업자번호를 넣으면 두 데이터 API(SelectGeunrojaGyIryeok / SelectBosuJeopsuList)가
+ *   HTTP 500 "An error has occurred." 로 즉시 끊긴다(포인트 차감 없음) — 실제로 12:13 실테스트가
+ *   이 값 때문에 데이터 호출 전부 실패했다. 같은 본문에서 BusinessNumber 만 암호화하면
+ *   HTTP 500 이 사라지고 정상 응답 경로(200 · 틸코 오류 코드)로 들어간다.
+ *   반면 `UserGroupFlag`·`IndividualFlag`·`BoheomFg`·`GyStatusCd`·`BoheomYear` 는 평문이 정상이다
+ *   (평문으로 보내도 500 이 나지 않음).
  */
-async function comwelPayload(aesKey, body, extraPlain = {}) {
+async function comwelPayload(aesKey, body, extraPlain = {}, extraEnc = {}) {
   const { group, individual } = comwelFlags(body);
   const auth = {
     ...(await encryptFields(
@@ -1114,7 +1140,8 @@ async function comwelPayload(aesKey, body, extraPlain = {}) {
     Auth: auth,
     UserGroupFlag: group,
     IndividualFlag: individual,
-    ...plainFields(extraPlain)
+    ...plainFields(extraPlain),
+    ...(await encryptFields(extraEnc, aesKey))
   };
 }
 
@@ -1123,9 +1150,9 @@ async function comwelLoginCheck(apiKey, body) {
   return callTilko(apiKey, "/api/v2.0/KcomwelSimpleAuth/LoginCheck", (aesKey) => comwelPayload(aesKey, body));
 }
 
-/** 고용·산재토탈 데이터 호출 (path + 최상위 조건 필드, 조건 필드는 평문) */
-async function comwelDataCall(apiKey, body, path, extraPlain = {}) {
-  return callTilko(apiKey, path, (aesKey) => comwelPayload(aesKey, body, extraPlain));
+/** 고용·산재토탈 데이터 호출 (path + 최상위 조건 필드: 평문/암호문 분리) */
+async function comwelDataCall(apiKey, body, path, extraPlain = {}, extraEnc = {}) {
+  return callTilko(apiKey, path, (aesKey) => comwelPayload(aesKey, body, extraPlain, extraEnc));
 }
 
 /** 토큰 자체가 검증되지 않은 응답(만료·재사용·위조) — 승인 대기와 구분해 재요청을 안내한다. */
@@ -1140,8 +1167,20 @@ function isTokenExpired(res) {
  * 승인 전 응답(토큰 검증 실패·미인증)의 문구 패턴.
  * Result === false 하나만으로 '대기'로 묶으면, 근로복지공단이 사유와 함께 거절한 응답
  * (사업장 미가입·대표자 불일치 등)까지 전부 "아직 승인이 확인되지 않았습니다"로 가려진다.
+ *
+ * ⚠ 2026-12-10 보강: 간편인증 앱에서 승인하기 전에는 틸코/근로복지공단이
+ * "토큰 검증 실패"·"인증이 완료되지 않았습니다"·"인증 진행 중"·"응답 없음" 같은
+ * 미승인 문구를 돌려준다. 이 문구를 놓치면 첫 폴링(12초)에서 곧바로 "인증이 안 됐다"로
+ * 멈춰 버리므로(사용자 12:13 실테스트 증상), 미승인 계열 표현을 넓게 담는다.
+ * 명백한 거절/만료는 AUTH_REJECT_RE 에서 먼저 걸러 '대기'로 묶지 않는다.
  */
-const AUTH_PENDING_RE = /토큰 검증 실패|토큰이 유효하지|토큰 유효 시간 만료|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패|승인 대기|인증 대기/;
+const AUTH_PENDING_RE = /토큰 검증 실패|토큰이 유효하지|인증이 완료되지|인증을 완료하지|인증 미완료|미승인|승인이 확인되지|승인 대기|인증 대기|인증 진행|진행 중|인증을 진행할 수 없습니다|로그인 요청이 실패|서명 대기|서명을 기다|응답이 없|응답을 기다|요청을 기다|아직 인증/;
+
+/** 명백한 거절·만료 문구 — 이 경우에는 '대기'가 아니라 사유를 보여 주고 폴링을 멈춘다. */
+const AUTH_REJECT_RE = /유효\s*시간.*(만료|지났|초과)|만료되었|사업장(이|은)?\s*(존재하지|없)|등록된 사업장이 없|가입되어 있지 않|가입되지 않|등록되어 있지 않|일치하지 않|명의가 다릅/;
+
+/** 간편인증 요청 후 이 시간 안의 토큰 오류는 "아직 승인 전"으로 본다(사용자가 앱에서 승인하는 시간). */
+const COMWEL_TOKEN_GRACE_MS = 180000; // 3분
 function isAuthPending(res) {
   const msg = String((res && (res.Message || res.TargetMessage)) || "");
   return AUTH_PENDING_RE.test(msg);
@@ -1192,10 +1231,48 @@ function tilkoDiag(res) {
   };
 }
 
-/** 틸코 오류 응답을 화면 문구로 (내부 키·원문 차단) */
+/**
+ * 틸코 오류 응답을 화면 문구로 (내부 키·원문 차단) */
 function tilkoErr(res) {
   if (!res) return null;
   return safeCustomerMessage(res.TargetMessage || res.Message, "자료를 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.");
+}
+
+/**
+ * 데이터 API 실패를 고객에게 보여 줄 수 있는 한글 안내로 바꾼다.
+ *  1) 틸코/근로복지공단이 한글 사유를 주면 그 사유를 그대로
+ *  2) 아니면 오류 코드별 안내문
+ *  3) 그래도 없으면 null (화면은 기본 문구를 쓴다)
+ */
+function comwelFailReason(res) {
+  if (!res) return null;
+  const reason = customerReason(res);
+  if (reason) return reason;
+  const code = Number(res.ErrorCode);
+  const map = {
+    7701001: "근로복지공단 조회 중 일시 오류가 발생했습니다(오류 코드 7701001).",
+    7701002: "조회에 필요한 값이 빠져 근로복지공단 조회를 하지 못했습니다(오류 코드 7701002).",
+    8801009: "간편인증 세션이 유효하지 않아 근로복지공단 조회를 하지 못했습니다(오류 코드 8801009).",
+    8801026: "조회 요청 형식이 맞지 않아 근로복지공단 조회를 하지 못했습니다(오류 코드 8801026).",
+    8801027: "조회 요청 형식이 맞지 않아 근로복지공단 조회를 하지 못했습니다(오류 코드 8801027)."
+  };
+  if (code && map[code]) return map[code];
+  if (res._http === 500) return "근로복지공단 조회 서버가 요청을 처리하지 못했습니다(HTTP 500).";
+  return null;
+}
+
+/** 실패한 데이터 호출의 오류 코드를 한 곳에 모아 내려준다(고객 화면에는 쓰지 않는다). */
+function comwelFailureCodes(worker, payroll) {
+  const pick = (r) =>
+    r
+      ? {
+          errorCode: r.ErrorCode ?? null,
+          targetCode: r.TargetCode || null,
+          status: r.Status || null,
+          http: r._http ?? null
+        }
+      : null;
+  return { workers: pick(worker), payroll: pick(payroll) };
 }
 
 /**
@@ -1215,16 +1292,33 @@ function customerReason(res) {
  *              또는 Status="OK" + Result=false 인데 사유가 비어 있는 경우(판단 근거 없음).
  *  - 실패: 사유가 한글로 내려온 경우 → 그 사유를 그대로 화면에 전달한다.
  */
-function comwelLoginVerdict(res) {
+function comwelLoginVerdict(res, opts = {}) {
   const r = res || {};
   const approved = r.Status === "OK" && !(r.Result === false || r.Result === "false");
-  const expired = !approved && isTokenExpired(r);
-  const reason = approved || expired ? null : customerReason(r);
-  const pending =
-    !approved &&
-    !expired &&
-    (isAuthPending(r) || isGenericTilkoError(r) || (r.Status === "OK" && !reason));
-  return { approved, expired, pending, reason };
+  if (approved) return { approved: true, expired: false, pending: false, reason: null };
+
+  const msg = String(r.TargetMessage || r.Message || "");
+  const tokenErr = isTokenExpired(r);
+  const rejected = AUTH_REJECT_RE.test(msg);
+
+  // 인증 요청 시각(authAt)을 알면 그 뒤 3분 안의 토큰 오류는 "승인 전"으로 본다.
+  // authAt 이 없으면 만료로 단정하지 않고 대기 쪽으로 둔다(성급히 중단하지 않는 쪽이 안전).
+  const authAt = Number(opts.authAt || 0);
+  const elapsed = authAt > 0 ? Date.now() - authAt : null;
+  const withinGrace = elapsed === null ? true : elapsed >= 0 && elapsed < COMWEL_TOKEN_GRACE_MS;
+  const explicitExpired = /유효\s*시간.*(만료|지났|초과)|만료되었|expired/i.test(msg);
+
+  const expired = !approved && (explicitExpired || (tokenErr && !withinGrace));
+  // 사유가 없고(대기 문구·영문·내부 문구) 만료도 아니면 → 계속 기다린다.
+  //  · 승인 전 미승인 문구, 사유 없는 HTTP 500, 알 수 없는 응답이 모두 여기로 온다.
+  // 사유가 한글로 내려오면 → 그 사유를 보여 주고 폴링을 멈춘다(거절·미가입·불일치 등).
+  let reason = expired ? null : customerReason(r);
+  if (!reason && !expired && rejected) {
+    // 거절 문구가 대기 문구 패턴과 겹쳐 걸러졌을 때의 보완(한글 사유만).
+    reason = safeCustomerMessage(cleanMessage(msg), "") || null;
+  }
+  const pending = !approved && !expired && !reason;
+  return { approved, expired, pending, reason, tokenErr, rejected, elapsed };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1252,9 +1346,12 @@ export default {
           biz_no_fallback: true,
           comwel_v2_spec: true,
           comwel_auth_scope: "identity-only",   // Auth=신원+토큰, 플래그·조건은 최상위
-          comwel_auth_encrypted: false,         // 암호화는 IdentityNumber·UserName·UserCellphoneNumber 만
+          comwel_auth_encrypted: "identity+businessno", // 암호화: IdentityNumber·UserName·UserCellphoneNumber·BusinessNumber·GwanriNo
+          comwel_bizno_encrypted: true,         // 2026-12-10: 평문 사업자번호 => 틸코 HTTP 500 (실측)
           comwel_status_poll: true,
+          comwel_pending_grace_ms: COMWEL_TOKEN_GRACE_MS,
           comwel_reason_detail: true,   // LoginCheck 실제 사유를 message/detail로 전달
+          comwel_error_codes: true,     // 데이터 API 실패 시 ErrorCode/TargetCode를 errorCodes로 전달
           comwel_poll_interval_ms: 12000,
           auto_chain: true,
           biz_status: true
@@ -1557,7 +1654,7 @@ export default {
       try {
         const body = await request.json();
         const res = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const { approved, expired, pending, reason } = comwelLoginVerdict(res);
+        const { approved, expired, pending, reason, tokenErr, elapsed } = comwelLoginVerdict(res, { authAt: body.authAt });
         return json({
           ok: true,
           authenticated: Boolean(approved),
@@ -1566,6 +1663,7 @@ export default {
           retry: expired,
           status: res.Status || null,
           errorCode: res.ErrorCode ?? null,
+          elapsedMs: elapsed,
           message: approved
             ? "고용·산재토탈 인증이 확인되었습니다."
             : expired
@@ -1598,13 +1696,16 @@ export default {
 
         // 로그인 대상 사업장의 주체 구분 (사업장=1, 대표자=1)
         const { group, individual } = comwelFlags(body);
-        // Auth 객체에는 신원·토큰만, 사업자번호·관리번호는 최상위 평문 필드다.
-        const commonTop = { BusinessNumber: bizNo }; // 사업자번호
-        if (body.gwanriNo) commonTop.GwanriNo = String(body.gwanriNo); // 관리번호(법인만)
+        // Auth 객체에는 신원·토큰만. 최상위에서
+        //   암호화: BusinessNumber·GwanriNo (평문이면 틸코가 HTTP 500으로 끊는다 — 2026-12-10 실측)
+        //   평문  : UserGroupFlag·IndividualFlag·BoheomFg·GyStatusCd·BoheomYear
+        const commonPlain = { BoheomFg: "2", GyStatusCd: "3" }; // 산재+고용 전체 / 고용+종료+휴직 전체
+        const commonEnc = { BusinessNumber: bizNo }; // 사업자번호(암호화)
+        if (body.gwanriNo) commonEnc.GwanriNo = String(body.gwanriNo); // 관리번호(법인만, 암호화)
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
-        const { approved, expired, pending, reason } = comwelLoginVerdict(login);
+        const { approved, expired, pending, reason, elapsed } = comwelLoginVerdict(login, { authAt: body.authAt });
         if (!approved) {
           return json({
             ok: false,
@@ -1614,6 +1715,7 @@ export default {
             retry: expired,
             status: login.Status || null,
             errorCode: login.ErrorCode ?? null,
+            elapsedMs: elapsed,
             message: expired
               ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청한 뒤 승인해 주세요."
               : pending
@@ -1625,19 +1727,24 @@ export default {
         }
 
         // 2) 근로자 고용정보 현황 (100P)
-        const worker = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok", {
-          ...commonTop,
-          BoheomFg: "2", // 산재+고용 전체
-          GyStatusCd: "3" // 고용+종료+휴직 전체
-        });
+        const worker = await comwelDataCall(
+          env.TILKO_API_KEY,
+          body,
+          "/api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok",
+          commonPlain,
+          commonEnc
+        );
         const workerRows = findArray(worker) || [];
 
-        // 3) 보수총액 신고내역 (100P) — BoheomYear(YYYY) 필수
+        // 3) 보수총액 신고내역 (100P) — BoheomYear(YYYY) 필수(평문)
         const boheomYear = digits(body.boheomYear) || String(new Date().getFullYear() - 1);
-        const payroll = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList", {
-          ...commonTop,
-          BoheomYear: boheomYear
-        });
+        const payroll = await comwelDataCall(
+          env.TILKO_API_KEY,
+          body,
+          "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList",
+          { BoheomYear: boheomYear },
+          commonEnc
+        );
         const payrollRows = findArray(payroll) || [];
 
         if (isAuthPending(worker) || isAuthPending(payroll)) {
@@ -1658,18 +1765,30 @@ export default {
           payrollRows.length > 0;
 
         if (!gotData) {
+          // 사유·오류코드를 고객 화면 문구로 빠짐없이 전달한다(내부 키·영문 원문은 제외).
+          const failReason = comwelFailReason(worker) || comwelFailReason(payroll);
           return json({
             ok: false,
             authenticated: true,
             message: "고용·산재토탈 근로자 내역을 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.",
-            // 인증은 됐지만 사업장 미가입·자료 없음 등 실제 사유가 있으면 화면에서 확인할 수 있게 한다.
-            detail: customerReason(worker) || customerReason(payroll) || null,
-            workers: { errorCode: worker.ErrorCode || null, message: tilkoErr(worker) },
-            payroll: { errorCode: payroll.ErrorCode || null, message: tilkoErr(payroll) },
+            detail: failReason,
+            errorCodes: comwelFailureCodes(worker, payroll),
+            workers: { errorCode: worker.ErrorCode || null, targetCode: worker.TargetCode || null, message: tilkoErr(worker) },
+            payroll: { errorCode: payroll.ErrorCode || null, targetCode: payroll.TargetCode || null, message: tilkoErr(payroll) },
             diagnostics: {
               workers: tilkoDiag(worker),
               payroll: tilkoDiag(payroll),
-              request: { userGroupFlag: group, individualFlag: individual, boheomYear, bizNo }
+              // 다음 런에서 원인을 바로 볼 수 있도록 실제 전송한 규격을 남긴다.
+              request: {
+                userGroupFlag: group,
+                individualFlag: individual,
+                boheomYear,
+                bizNo,
+                boheomFg: commonPlain.BoheomFg,
+                gyStatusCd: commonPlain.GyStatusCd,
+                businessNumberEncrypted: true,
+                gwanriNoEncrypted: Boolean(commonEnc.GwanriNo)
+              }
             }
           });
         }

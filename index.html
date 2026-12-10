@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.3" />
+  <meta name="build" content="2026-12-10.4" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -2090,7 +2090,7 @@
   // ── 고용·산재토탈 연속 인증 (1/2 홈택스 → 2/2 고용·산재토탈) ──────────
   // 카톡·PASS 알림이 겹치지 않도록 홈택스 조회가 끝난 뒤에 고용·산재토탈 인증을 보낸다.
   const COMWEL_POLL_INTERVAL = 12000;   // 승인 확인 1회당 20P — 12초 간격으로 줄여 소모를 줄인다
-  const COMWEL_POLL_MAX = 5;
+  const COMWEL_POLL_MAX = 7;            // 12초 × 7 ≈ 84초. 승인 전 첫 폴링에서 바로 멈추지 않도록 여유를 둔다
   let comwelUi = { state: "idle", note: "", showCheck: false, showAuth: false };
   let comwelPollTimer = null;
   let comwelPollCount = 0;
@@ -2190,7 +2190,8 @@
       if (!data.ok || !data.auth) {
         throw new Error(comwelKoMessage(data.message, "고용·산재토탈 간편인증 요청을 보내지 못했습니다. 잠시 후 다시 시도해 주세요."));
       }
-      comwelSession = Object.assign({}, liveSession, data.auth);
+      // 인증 요청 시각을 함께 보관한다 — 서버가 "아직 승인 전"과 "유효시간 만료"를 구분하는 기준.
+      comwelSession = Object.assign({}, liveSession, data.auth, { authAt: Date.now() });
       setComwel({ state: "waiting", note: "승인되면 자동으로 근로자 내역을 불러옵니다.", showAuth: false, showCheck: true });
       scheduleComwelPoll(COMWEL_POLL_INTERVAL);
     } catch (e) {
