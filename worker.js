@@ -4,6 +4,7 @@
  * Endpoints
  *  - GET  /api/health
  *  - POST /api/hometax/auth   : 홈택스 간편인증 요청 (Tilko v2.0 SimpleAuthRequest)
+ *  - POST /api/hometax/status : 홈택스 승인 여부만 확인 (logincheck 1회 — 폴링용 경량)
  *  - POST /api/hometax/check  : 인증확인 + 사업장목록 + 최근 5년 세액/매출/매입 + 예상환급 산출
  *  - POST /api/comwel/auth    : 고용·산재토탈서비스 간편인증 요청 (2단계)
  *  - POST /api/comwel/check   : 인증확인 + 상시근로자/보수총액 조회 (2단계)
@@ -157,7 +158,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.11-biz";
+const WORKER_VERSION = "2026-12-10.12-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -171,6 +172,7 @@ const WORKER_VERSION = "2026-12-10.11-biz";
 /* ------------------------------------------------------------------ */
 const STAFF_GATED_PATHS = [
   "/api/hometax/auth",
+  "/api/hometax/status", // logincheck 20P/회 — 승인 확인 폴링도 막아 둔다
   "/api/hometax/check",
   "/api/comwel/auth",
   "/api/comwel/status", // LoginCheck = 20P/회 — 승인 확인 폴링도 막아 둔다
@@ -1417,6 +1419,9 @@ async function sendHometaxAuthFamily(session, body, path, opts = {}) {
   // 1) Auth 객체 + UserCellphone(문서 표기)만 — 가장 정본에 가까운 모양
   let res = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "alias" }));
   if (okEnough(res)) return res;
+  // 경량 폴링(logincheck): 미승인 세션은 사유 없는 HTTP 500("An error has occurred.")로 돌아온다.
+  // 이건 규격 거부가 아니므로 다른 휴대폰 필드 모양을 더 시도하지 않고 바로 돌려준다(지연·불필요 호출 방지).
+  if (opts.stopOnGenericError && !isParamError(res) && isGenericTilkoError(res)) return res;
   let emptyOk = res?.Status === "OK";
 
   // 2) Auth 객체 + UserCellphoneNumber만(uternaat32 에서 검증된 모양)
@@ -2343,7 +2348,10 @@ export default {
           hometax_date_fallback: true,      // 기간이 거부되거나 0행이면 날짜 없이 1회(기본 조회창)
           hometax_no_date_api: ["utecrcb013", "utecrcb005", "uteetbda01"], // 기간·Year 를 받지 않는 4개(실으면 8801026)
           hometax_diag_line: true,          // 2026-12-10.11: 시트 비고에 API별 상태·행 수·키 한 줄
-          staff_code_gate: STAFF_GATED_PATHS, // 2026-12-10.11: 이 4개 엔드포인트는 담당자 코드 필요
+          staff_code_gate: STAFF_GATED_PATHS, // 2026-12-10.12: 담당자 코드가 필요한 엔드포인트 목록
+          hometax_status_poll: true,         // 2026-12-10.12: /api/hometax/status — logincheck 1회로 승인만 확인
+          hometax_auto_check: true,          // 2026-12-10.12: 승인 확인 시 프론트가 조회를 자동 시작
+          comwel_resume_on_visible: true,    // 2026-12-10.12: 백그라운드 복귀 시 즉시 1회 확인
           workers_summary: true,            // 2026-12-10.11: 근로자 이름·근무기간(입사~퇴사) 요약
           hometax_vat_return: true,         // 부가세 신고서 공급가액(stasAmt) → 연도별 매출 근거
           hometax_amount_keys: ["TotaAmt", "ogntxSbtrPmtTxamt", "totaTrsAmt", "stasAmt"],
@@ -2387,6 +2395,47 @@ export default {
         });
       } catch (err) {
         return json({ ok: false, message: err.message }, 500);
+      }
+    }
+
+    /* ---------------- 홈택스 승인 확인 전용 (폴링용 경량) ---------------- */
+    // logincheck 만 호출한다(사업장 목록 200P 호출 없음). 승인되면 프론트가 곧바로 /check 로 조회를 시작한다.
+    //  · 승인됨 → { authenticated: true }  (한 번만 나가고 프론트가 폴링을 멈춘다)
+    //  · 미승인 → { pending: true }        (틸코가 사유 없이 거절하는 미승인 세션은 과금 없음)
+    if (url.pathname === "/api/hometax/status" && request.method === "POST") {
+      if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
+      try {
+        const body = await request.json();
+        const session = await createTilkoSession(env.TILKO_API_KEY);
+        const checkRes = await sendHometaxAuthFamily(
+          session,
+          body,
+          "/api/v1.0/hometaxsimpleauth/logincheck",
+          { stopOnGenericError: true }
+        );
+        const cls = classifyAuthRes(checkRes);
+        const msg = cleanMessage(checkRes?.TargetMessage || checkRes?.Message);
+        if (cls === "ok") {
+          return json({
+            ok: true,
+            authenticated: true,
+            pending: false,
+            staffName,
+            message: "홈택스 간편인증이 확인되었습니다."
+          });
+        }
+        return json({
+          ok: true,
+          authenticated: false,
+          pending: true,
+          staffName,
+          status: checkRes?.Status || null,
+          message: cls === "pending"
+            ? safeCustomerMessage(msg, "아직 홈택스 간편인증 승인이 확인되지 않았습니다.")
+            : "아직 홈택스 간편인증 승인이 확인되지 않았습니다."
+        });
+      } catch (err) {
+        return json({ ok: false, authenticated: false, pending: true, message: err.message }, 500);
       }
     }
 

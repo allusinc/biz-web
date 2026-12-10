@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.11" />
+  <meta name="build" content="2026-12-10.12" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -926,7 +926,7 @@
 
     <div id="liveWaitBox" class="live-wait hidden">
       <div style="font-weight:800;color:var(--navy);font-size:15px;margin-bottom:4px;">📱 스마트폰에서 인증을 완료해 주세요</div>
-      <div style="font-size:13px;color:var(--muted);margin-bottom:12px;">선택하신 앱에 도착한 인증 알림을 승인하신 뒤 아래 버튼을 눌러주세요.</div>
+      <div style="font-size:13px;color:var(--muted);margin-bottom:12px;" id="liveWaitHint">선택하신 앱에서 인증을 승인하시면 자동으로 조회가 시작됩니다. (아래 버튼은 바로 조회할 때 쓸 수 있습니다)</div>
       <button type="button" id="liveCheckBtn" onclick="checkHometaxReport()" style="width:100%;padding:13px;border:none;border-radius:10px;background:var(--blue);color:#fff;font-size:14.5px;font-weight:700;cursor:pointer;">
         인증 완료 · 홈택스 내역 불러오기
       </button>
@@ -1677,6 +1677,132 @@
     liveAuthType = btn.dataset.type;
   }
 
+  // ── 1단계 홈택스 승인 자동 확인 ──────────────────────────────────────
+  // 사용자가 카톡·PASS에서 승인만 하면 조회가 저절로 시작된다("조회 버튼 또 누르기" 없앰).
+  // 홈택스 logincheck 도 포인트가 나가므로 매초 확인하지 않는다:
+  //   · 인증 요청 후 8초 뒤 1회, 이후 10초 간격, 최대 6회까지
+  //   · 화면으로 돌아왔을 때(visibilitychange/pageshow/focus)는 마지막 확인 후 5초가 지났으면 1회 앞당김
+  //   · 수동 버튼을 눌렀거나 조회가 끝나면 즉시 중단
+  const HOMETAX_POLL_FIRST_MS = 8000;
+  const HOMETAX_POLL_INTERVAL = 10000;
+  const HOMETAX_POLL_MAX = 6;
+  const HOMETAX_RESUME_MIN_GAP_MS = 5000;
+  const HOMETAX_RESUME_DEBOUNCE_MS = 500;
+  const HOMETAX_CHECK_LABEL = "인증 완료 · 홈택스 내역 불러오기";
+  let hometaxPollTimer = null;
+  let hometaxPollCount = 0;
+  let hometaxLastPollAt = 0;         // 마지막 승인 확인 요청 시각
+  let hometaxRequestedAt = 0;        // 마지막 인증 요청 시각(요청 직후 과도한 확인 방지)
+  let hometaxStatusInFlight = false; // /api/hometax/status 진행 중
+  let hometaxCheckRunning = false;   // /api/hometax/check(조회) 진행 중
+  let hometaxAutoStarted = false;    // 자동 확인이 조회를 이미 시작했는지
+  let hometaxAutoStopped = false;    // 수동 시작·조회 완료·오류로 자동 확인 중단
+  let hometaxCheckDone = false;      // 이번 인증 세션에서 조회가 이미 끝났는지
+  let hometaxEpoch = 0;              // 인증 세션 세대 — 이전 세션의 늦은 응답을 버린다
+
+  function clearHometaxPollTimer() {
+    if (hometaxPollTimer) clearTimeout(hometaxPollTimer);
+    hometaxPollTimer = null;
+  }
+
+  /** 새 인증 요청마다 자동 확인 상태를 초기화한다 */
+  function resetHometaxAutoWatch() {
+    clearHometaxPollTimer();
+    hometaxEpoch += 1;
+    hometaxPollCount = 0;
+    hometaxLastPollAt = 0;
+    hometaxAutoStarted = false;
+    hometaxAutoStopped = false;
+    hometaxCheckDone = false;
+    hometaxStatusInFlight = false;
+    hometaxRequestedAt = Date.now();
+    const btn = document.getElementById("liveCheckBtn");
+    if (btn) { btn.disabled = false; btn.textContent = HOMETAX_CHECK_LABEL; }
+    setHometaxWaitHint("스마트폰에서 인증을 승인하시면 자동으로 조회가 시작됩니다. (보통 5~10초)");
+  }
+
+  /** 대기 안내문을 바꾼다 (liveWaitHint) */
+  function setHometaxWaitHint(text) {
+    const el = document.getElementById("liveWaitHint");
+    if (el) el.textContent = text;
+  }
+
+  /** 자동 확인이 필요한 상태인가 — 수동 시작·조회 완료·중단·횟수 소진·진행 중이면 하지 않는다 */
+  function hometaxAutoWanted() {
+    if (!liveSession) return false;
+    if (hometaxAutoStopped || hometaxAutoStarted) return false;
+    if (hometaxCheckDone) return false;
+    if (hometaxPollCount >= HOMETAX_POLL_MAX) return false;
+    if (hometaxStatusInFlight || hometaxCheckRunning) return false;
+    return true;
+  }
+
+  function scheduleHometaxPoll(ms) {
+    clearHometaxPollTimer();
+    hometaxPollTimer = setTimeout(pollHometaxStatus, ms);
+  }
+
+  /** 인증 요청 직후 자동 확인을 시작한다 */
+  function startHometaxAutoWatch() {
+    if (!liveSession) return;
+    if (liveBizNoValue().length !== 10) return;   // 사업자번호가 없으면 조회로 이어질 수 없다
+    scheduleHometaxPoll(HOMETAX_POLL_FIRST_MS);
+  }
+
+  /** 화면 복귀 시: 남은 10초 대기를 기다리지 않고 승인 확인을 1회 앞당긴다 */
+  function resumeHometaxPolling() {
+    if (document.visibilityState !== "visible") return;
+    if (!hometaxAutoWanted()) return;
+    const since = Math.max(hometaxLastPollAt || 0, hometaxRequestedAt || 0);
+    if (Date.now() - since < HOMETAX_RESUME_MIN_GAP_MS) return;
+    clearHometaxPollTimer();
+    hometaxPollTimer = setTimeout(function () {
+      hometaxPollTimer = null;
+      if (document.visibilityState !== "visible") return;
+      if (!hometaxAutoWanted()) return;
+      pollHometaxStatus();
+    }, HOMETAX_RESUME_DEBOUNCE_MS);
+  }
+
+  /** 승인 여부만 가볍게 확인(/api/hometax/status) → 승인됐으면 조회를 자동 시작 */
+  async function pollHometaxStatus() {
+    hometaxPollTimer = null;
+    if (!hometaxAutoWanted()) return;
+    if (liveBizNoValue().length !== 10) return;
+    const epoch = hometaxEpoch;
+    hometaxPollCount += 1;
+    hometaxLastPollAt = Date.now();
+    hometaxStatusInFlight = true;
+    let approved = false;
+    try {
+      const res = await fetch("/api/hometax/status", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
+        body: JSON.stringify({ ...liveSession, bizNo: liveBizNoValue(), staffCode: staffCodeValue() })
+      });
+      const data = await res.json();
+      if (epoch !== hometaxEpoch || !liveSession) return;
+      approved = Boolean(data && data.authenticated);
+    } catch (_) {
+    } finally {
+      if (epoch === hometaxEpoch) hometaxStatusInFlight = false;
+    }
+    if (epoch !== hometaxEpoch || !liveSession) return;
+    if (approved) {
+      // 승인 확인 → 사용자가 버튼을 누르지 않아도 바로 조회가 시작된다.
+      hometaxAutoStarted = true;
+      clearHometaxPollTimer();
+      checkHometaxReport(true);
+      return;
+    }
+    if (hometaxPollCount < HOMETAX_POLL_MAX) {
+      scheduleHometaxPoll(HOMETAX_POLL_INTERVAL);
+    } else {
+      // 자동 확인을 다 썼으면 버튼으로 넘긴다(포인트 보호).
+      setHometaxWaitHint("승인을 자동으로 확인하지 못했습니다. 승인하셨다면 아래 버튼을 눌러 주세요.");
+    }
+  }
+
   async function requestHometaxAuth() {
     const errEl = document.getElementById("liveError");
     errEl.classList.add("hidden");
@@ -1740,8 +1866,16 @@
         reqTxId: json.auth.ReqTxId
       };
       saveAuthToSheet("요청", { bizNo: bizNoDigits });
+      // 1단계: 승인만 하면 조회가 자동으로 시작되게 확인을 걸어 둔다.
+      resetHometaxAutoWatch();
+      startHometaxAutoWatch();
       // 새 인증 세션이므로 2단계 상태를 초기화한다.
       clearTimeout(comwelPollTimer);
+      comwelPollTimer = null;
+      comwelInFlight = false;
+      comwelChecking = false;
+      comwelAuthing = false;
+      comwelRetryPending = false;
       comwelAutoStarted = false;
       comwelSession = null;
       comwelEpoch += 1;      // 새 인증 세션 — 진행 중이던 대기·재확인 루프를 모두 무효화
@@ -1759,18 +1893,25 @@
     }
   }
 
-  async function checkHometaxReport() {
+  async function checkHometaxReport(auto) {
     if (!liveSession) return;
+    // 자동 확인과 수동 버튼이 겹쳐 두 번 조회(포인트 2배)하지 않게 막는다.
+    if (hometaxCheckRunning) return;
+    hometaxCheckRunning = true;
+    clearHometaxPollTimer();
+    // 수동으로 눈르면 자동 확인은 더 하지 않는다.
+    if (!auto) hometaxAutoStopped = true;
     const errEl = document.getElementById("liveError");
     errEl.classList.add("hidden");
     // 인증을 기다리는 사이 번호를 지운 경우: 포인트를 쓰는 조회 전에 다시 받는다.
     if (liveBizNoValue().length !== 10) {
+      hometaxCheckRunning = false;
       blockForBizNo("조회할 사업자등록번호 10자리를 입력해 주세요.");
       return;
     }
     const btn = document.getElementById("liveCheckBtn");
     btn.disabled = true;
-    btn.textContent = "홈택스 내역 조회 중...";
+    btn.textContent = auto ? "자동으로 조회 중..." : "홈택스 내역 조회 중...";
 
     try {
       const res = await fetch("/api/hometax/check", {
@@ -1784,16 +1925,27 @@
       }
 
       lastLiveData = data;
+      hometaxCheckDone = true;   // 이번 세션 조회 완료 — 자동 확인을 더 하지 않는다
       renderReport(data);
+      // 조회가 끝났으니 대기 안내는 치운다(아래 결과에 사업장 목록·예상 환급이 나온다).
+      document.getElementById("liveWaitBox").classList.add("hidden");
       // 1/2 홈택스 완료 → 같은 세션으로 2/2 고용·산재토탈 간편인증을 바로 이어서 보낸다.
       // (앱 알림이 겹치지 않도록 홈택스 조회가 끝난 뒤에 보낸다)
       if (!comwelAutoStarted) autoChainComwel();
     } catch (e) {
-      errEl.textContent = e.message;
-      errEl.classList.remove("hidden");
+      if (auto) {
+        // 자동 조회가 실패해도 오류 배너로 놀래키지 않고 자동 확인을 멈춘다(재조회로 포인트를 쓰지 않는다).
+        hometaxAutoStarted = false;
+        hometaxAutoStopped = true;
+        setHometaxWaitHint("자동 조회가 되지 않았습니다. 아래 버튼을 눌러 주세요.");
+      } else {
+        errEl.textContent = e.message;
+        errEl.classList.remove("hidden");
+      }
     } finally {
+      hometaxCheckRunning = false;
       btn.disabled = false;
-      btn.textContent = "인증 완료 · 홈택스 내역 불러오기";
+      btn.textContent = HOMETAX_CHECK_LABEL;
     }
   }
 
@@ -2207,6 +2359,19 @@
   let comwelCheckRetry = 0;
   let comwelEpoch = 0;            // 인증 세션 세대 — 늦게 도착한 이전 응답이 화면·폴링을 덮어쓰지 못하게 한다
   let comwelAutoStarted = false;
+  // ── 모바일 백그라운드 복귀 대응 ──────────────────────────────────────
+  // 카톡·네이버 앱에서 승인하는 동안 브라우저가 내려가면 setTimeout 폴링이 멈추거나 밀린다.
+  // 화면으로 돌아온 순간 남은 대기를 취소하고 바로 1회 확인하되, 확인 1회가 20P이므로
+  // 진행 중·직후 중복 요청은 막는다.
+  const COMWEL_RESUME_DEBOUNCE_MS = 500;   // 복귀 직후 확인까지의 디바운스
+  const COMWEL_RESUME_MIN_GAP_MS = 3000;   // 직전 확인 후 3초 안에는 다시 확인하지 않는다
+  let comwelInFlight = false;       // /api/comwel/status(승인 확인, 20P) 진행 중
+  let comwelChecking = false;       // /api/comwel/check(승인 확인 20P + 내역 조회) 진행 중
+  let comwelAuthing = false;        // 인증 요청(/api/comwel/auth) 진행 중
+  let comwelRetryPending = false;   // 승인 반영 재확인(4초) 타이머가 걸려 있음
+  let comwelCheckToken = 0;         // checkComwelData 진행 표시의 소유권(늦게 끝난 이전 회차가 플래그를 지우지 않게)
+  let comwelLastPollAt = 0;         // 마지막 승인 확인 요청을 보낸 시각
+  let comwelResumeTimer = null;     // 복귀 디바운스 타이머
 
   /** 고객 화면에 영문 오류·내부 코드·API 키·포인트 문구가 절대 노출되지 않도록 한글 안내로 바꾼다 */
   function comwelKoMessage(msg, fallback) {
@@ -2297,6 +2462,11 @@
     comwelEpoch += 1;      // 이전 대기·재확인 루프(늦게 도착한 응답)를 모두 무효화한다
     comwelPollCount = 0;
     comwelCheckRetry = 0;
+    comwelInFlight = false;      // 세대가 바뀌었으니 이전 요청의 플래그를 정리한다
+    comwelChecking = false;
+    comwelCheckToken += 1;
+    comwelRetryPending = false;
+    comwelAuthing = true;
     setComwel({ state: "authing", note: auto ? "홈택스 인증이 끝나 이어서 요청합니다…" : "", showAuth: false, showCheck: false });
     try {
       const res = await fetch("/api/comwel/auth", {
@@ -2323,6 +2493,8 @@
       scheduleComwelPoll(COMWEL_POLL_FIRST_MS);
     } catch (e) {
       setComwel({ state: "idle", note: '<span>' + esc(e.message) + "</span>", showAuth: true });
+    } finally {
+      comwelAuthing = false;
     }
   }
 
@@ -2331,14 +2503,65 @@
     comwelPollTimer = setTimeout(pollComwelStatus, ms);
   }
 
+  /** 지금 화면으로 돌아왔을 때 바로 1회 확인해도 되는 상태인가 (중복 과금 방지 가드) */
+  function comwelResumeEligible() {
+    if (!comwelSession) return false;
+    // 인증 요청·승인 확인·내역 조회·재확인이 진행 중이면 그 흐름에 맡긴다.
+    if (comwelAuthing || comwelInFlight || comwelChecking || comwelRetryPending) return false;
+    const st = comwelUi.state;
+    if (st !== "waiting" && st !== "authing") return false;   // done·fallback·idle은 확인할 것이 없다
+    if (comwelPollCount >= COMWEL_POLL_MAX) return false;      // 자동 확인 소진 → 수동 버튼 안내 유지(과금 방지)
+    if (Date.now() - comwelLastPollAt < COMWEL_RESUME_MIN_GAP_MS) return false;
+    return true;
+  }
+
+  /**
+   * 카톡·네이버 앱에서 승인하고 브라우저로 돌아온 순간: 백그라운드에서 밀린 setTimeout을
+   * 기다리지 않고 짧은 디바운스 뒤 승인 확인을 1회 바로 실행한다. 남아 있던 예약 타이머는
+   * 취소해 같은 확인을 두 번(회당 20P) 하지 않는다.
+   */
+  function resumeComwelPolling() {
+    if (document.visibilityState !== "visible") return;
+    if (comwelResumeTimer) clearTimeout(comwelResumeTimer);
+    comwelResumeTimer = setTimeout(function () {
+      comwelResumeTimer = null;
+      if (document.visibilityState !== "visible") return;
+      if (!comwelResumeEligible()) return;
+      clearTimeout(comwelPollTimer);
+      comwelPollTimer = null;
+      pollComwelStatus();
+    }, COMWEL_RESUME_DEBOUNCE_MS);
+  }
+
+  // 아이폰 사파리는 앱 전환 복귀 시 visibilitychange·pageshow·focus 중 일부만 올 수 있어
+  // 셋 다 받는다(디바운스와 가드로 실제 확인은 1회만 실행된다).
+  function onAppForeground() {
+    resumeHometaxPolling();   // 1단계: 홈택스 승인 확인을 앞당긴다
+    resumeComwelPolling();    // 2단계: 고용·산재토탈 승인 확인을 앞당긴다
+  }
+
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") onAppForeground();
+  });
+  window.addEventListener("pageshow", function () {
+    onAppForeground();
+  });
+  window.addEventListener("focus", function () {
+    onAppForeground();
+  });
+
   async function pollComwelStatus() {
     if (!comwelSession) return;
+    // 복귀 감지·예약 타이머·수동 버튼이 겹쳐 두 번 확인(각 20P)하지 않도록 막는다.
+    if (comwelInFlight || comwelChecking) return;
     if (comwelPollCount >= COMWEL_POLL_MAX) {
       setComwel({ state: "waiting", showCheck: true, showAuth: false, note: "스마트폰 승인을 기다리고 있습니다. 승인하셨다면 아래 버튼을 눌러 확인해 주세요." });
       return;
     }
     const epoch = comwelEpoch;
     comwelPollCount += 1;
+    comwelLastPollAt = Date.now();
+    comwelInFlight = true;
     let tickNote = "";
     try {
       const res = await fetch("/api/comwel/status", {
@@ -2381,7 +2604,10 @@
         return;
       }
       tickNote = comwelDetailLine(data.detail, "");
-    } catch (_) {}
+    } catch (_) {
+    } finally {
+      if (epoch === comwelEpoch) comwelInFlight = false;
+    }
     if (epoch !== comwelEpoch) return;
     setComwel({
       showCheck: true,   // 보조 버튼은 첫 확인 뒤부터 조용히 노출한다(자동 확인은 계속된다)
@@ -2403,7 +2629,24 @@
     return set.size || rows.length;
   }
 
+  /**
+   * 승인 확인 + 내역 조회는 회당 20P+100P 가 나간다. 진행 중에 겹쳐 들어온 호출(버튼 연타·
+   * 화면 복귀·폴링)은 버리고, 끝나면 플래그를 반드시 내린다.
+   */
   async function checkComwelData(manual) {
+    if (!comwelSession || !lastLiveData) return;
+    if (comwelChecking) return;
+    comwelChecking = true;
+    comwelRetryPending = false;
+    const token = ++comwelCheckToken;
+    try {
+      await checkComwelDataRun(manual);
+    } finally {
+      if (token === comwelCheckToken) comwelChecking = false;
+    }
+  }
+
+  async function checkComwelDataRun(manual) {
     if (!comwelSession || !lastLiveData) return;
     clearTimeout(comwelPollTimer);
     comwelPollTimer = null;
@@ -2452,6 +2695,7 @@
                 comwelDetailLine(data.detail, "")
             });
             clearTimeout(comwelPollTimer);
+            comwelRetryPending = true;
             comwelPollTimer = setTimeout(function () {
               if (epoch === comwelEpoch) checkComwelData();
             }, COMWEL_CHECK_RETRY_MS);
