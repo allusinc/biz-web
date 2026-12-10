@@ -164,12 +164,11 @@ const WORKER_VERSION = "2026-12-10.11-biz";
 /*  틸코 포인트는 간편인증 요청·조회 엔드포인트에서 나간다.           */
 /*  아무나 주소만 알아도 우리 포인트로 조회할 수 있으면 안 되므로,      */
 /*  유효한 담당자 코드가 있을 때만 틸코를 부른다(불일치·누락 = 0건).   */
-/*  · 대소문자 무관(GN9001 = gn9001). 코드는 여기서만 관리한다.          */
+/*  ⚠ 코드는 **공개 저장소에 두지 않는다**(이 저장소는 public).           */
+/*    Cloudflare Secret `STAFF_CODES` 에 JSON 으로 넣는다:               */
+/*      {"<코드>":"<담당자명>", ...}  (예: 4~8자 코드 — 저장소에 쓰지 않는다) */
+/*    (대소문자 무관). 시크릿이 없으면 게이트는 닫힌 상태(503)다.       */
 /* ------------------------------------------------------------------ */
-const STAFF_CODES = {
-  gn9001: "박준원",
-  gn9002: "이정재"
-};
 const STAFF_GATED_PATHS = [
   "/api/hometax/auth",
   "/api/hometax/check",
@@ -178,11 +177,30 @@ const STAFF_GATED_PATHS = [
   "/api/comwel/check"
 ];
 
+/** 담당자 코드 표(env.STAFF_CODES JSON). 값은 저장소에 남기지 않는다. */
+function staffCodesMap(env) {
+  const raw = env && env.STAFF_CODES;
+  if (!raw) return {};
+  try {
+    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+    const out = {};
+    for (const [k, v] of Object.entries(parsed || {})) {
+      const key = String(k || "").trim().toLowerCase();
+      const name = String(v || "").trim();
+      if (key && name) out[key] = name;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 /** 담당자 코드 → 담당자명(대소문자 무관). 없으면 "" */
-function staffNameFor(code) {
+function staffNameFor(env, code) {
   const c = String(code || "").trim().toLowerCase();
   if (!c) return "";
-  return Object.prototype.hasOwnProperty.call(STAFF_CODES, c) ? STAFF_CODES[c] : "";
+  const map = staffCodesMap(env);
+  return Object.prototype.hasOwnProperty.call(map, c) ? map[c] : "";
 }
 
 /** 헤더(X-Staff-Code) → 본문(staffCode) 순으로 담당자 코드를 꺼낸다 */
@@ -200,7 +218,7 @@ async function staffCodeFromRequest(request) {
 
 /** 성공: { ok: true, staffName } / 실패: { ok: false, response } */
 async function staffGate(request, env) {
-  if (!Object.keys(STAFF_CODES).length) {
+  if (!Object.keys(staffCodesMap(env)).length) {
     return {
       ok: false,
       response: json(
@@ -223,7 +241,7 @@ async function staffGate(request, env) {
       )
     };
   }
-  const staffName = staffNameFor(given);
+  const staffName = staffNameFor(env, given);
   if (!staffName) {
     return {
       ok: false,
@@ -2291,8 +2309,8 @@ export default {
       return json({
         ok: true,
         tilko_configured: Boolean(env.TILKO_API_KEY),
-        staff_code_configured: Object.keys(STAFF_CODES).length > 0,
-        staff_code_count: Object.keys(STAFF_CODES).length,
+        staff_code_configured: Object.keys(staffCodesMap(env)).length > 0,
+        staff_code_count: Object.keys(staffCodesMap(env)).length,
         version: WORKER_VERSION,
         features: {
           flow: "v1.0(hometax)+v2.0(comwel)",
