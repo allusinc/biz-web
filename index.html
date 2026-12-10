@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.8" />
+  <meta name="build" content="2026-12-10.9" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -1869,13 +1869,21 @@
     else estText = "약 " + fmtWon(minMan * 10000) + " ~ " + fmtWon(maxMan * 10000);
 
     const won = (n) => Number(n || 0);
-    // 자료가 없는 해(매출·매입·건수 모두 0)는 한 줄씩 늘어놓지 않는다.
+    // 연도별 한 줄: 신고 공급가액(부가세 신고)·전자세금계산서·현금영수증·납부세액을 있는 것만 적는다.
+    const srcLabel = { vatReturn: "신고", etaxCash: "거래자료" };
     const yearLines = years.filter((y) =>
-      won(y.sales) || won(y.purchases) || won(y.salesCount) || won(y.purchaseCount)
-    ).map((y) =>
-      y.year + ": 매출 " + won(y.sales).toLocaleString() + "원 / 매입 " + won(y.purchases).toLocaleString() +
-      "원 (" + (y.salesCount || 0) + "/" + (y.purchaseCount || 0) + "건)"
-    ).join("\n");
+      won(y.sales) || won(y.purchases) || won(y.salesCount) || won(y.purchaseCount) ||
+      won(y.cashSales) || won(y.vatBase) || won(y.taxPaid)
+    ).map((y) => {
+      const parts = [];
+      if (won(y.revenue)) parts.push("매출 " + won(y.revenue).toLocaleString() + "원" + (y.revenueSource ? "(" + (srcLabel[y.revenueSource] || y.revenueSource) + ")" : ""));
+      if (won(y.vatBase)) parts.push("부가세신고 " + won(y.vatBase).toLocaleString() + "원");
+      if (won(y.sales)) parts.push("세금계산서 " + won(y.sales).toLocaleString() + "원(" + (y.salesCount || 0) + "건)");
+      if (won(y.cashSales)) parts.push("현금영수증 " + won(y.cashSales).toLocaleString() + "원");
+      if (won(y.purchases)) parts.push("매입 " + won(y.purchases).toLocaleString() + "원(" + (y.purchaseCount || 0) + "건)");
+      if (won(y.taxPaid)) parts.push("납부세액 " + won(y.taxPaid).toLocaleString() + "원");
+      return y.year + ": " + parts.join(" / ");
+    }).join("\n");
 
     const amt = (k) => won((docs[k] || {}).amount);
     const helpText = help && (help.bookingDuty || help.expenseRate)
@@ -2408,19 +2416,25 @@
       }
 
       const workers = data.workers || {};
-      const workerCount = countWorkers(workers.rows || []);
+      const workerCount = Number(data.employeeCount) > 0
+        ? Number(data.employeeCount)
+        : countWorkers(workers.rows || []);
       if (workerCount > 0) {
         liveEmployees = workerCount;
         liveYouth = Math.min(liveYouth || 0, workerCount);
       }
 
       // 근로자 건수·보수총액 같은 상세 금액은 고객 화면에 표시하지 않는다.
+      const yoy = Array.isArray(data.payroll && data.payroll.years)
+        ? data.payroll.years.filter((p) => p && p.status === "OK")
+        : [];
       comwelUi = Object.assign({}, comwelUi, {
         state: "done",
         showCheck: false,
         showAuth: false,
         note: workerCount > 0
-          ? '<span style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ' + workerCount + "명</span><div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
+          ? '<span style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ' + workerCount + "명" +
+            (yoy.length ? " (보험년도 " + yoy.length + "개년)" : "") + "</span><div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
           : '<span>조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</span>'
       });
 

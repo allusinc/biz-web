@@ -74,6 +74,28 @@
  *    - 파라미터 검증을 통과한 호출은 토큰 검증에서 실패해도 100P 가 차감된다(16:23 프로브로 확인).
  *      토큰 검증만 보려는 프로브도 포인트를 쓴다.
  *
+ * *  ✅ 2026-12-10.9 실측 확정 (틸코 공식 데모 문서 = 요청 스펙 원본, work/tilko/docs/demo/)
+ *    실테스트(FR-261210-9690, 사업자 116-54-00588) 5년 매출·직원 누락의 원인 4가지:
+ *    1) `mybusinessregistrations2`·`logincheck`·`uternaat32` 는 **Auth 객체(Auth.*)로 감싼 규격**이다.
+ *       평면(CxId·Token…)으로 보내면 틸코가 오류 없이 Status OK + 빈 결과를 돌려줘
+ *       "홈택스 사업장 목록에 없음"이 됐다(사업자 상태·상호·업태가 통째로 비어 있던 이유).
+ *       → 데이터 API(납부서·전자세금계산서·현금영수증)만 평면이고, 인증계열 3개는 Auth 객체다.
+ *    2) `UTEETBDA01/MaeChul·MaeIb` 는 `Year` 를 받지 않는다. **StartDate/EndDate(평문, yyyyMMdd)** 를
+ *       받고, 없으면 오늘부터 90일만 조회한다. Year 를 보내면 규격 오류(8801026·널 참조)로 떨어진다.
+ *    3) `UTECRCB013/005`(현금영수증)도 StartDate/EndDate(평문)를 받고 기본 90일만 조회한다.
+ *       (화면의 현금영수증 매출 1,956,566원은 90일치였고, 게다가 합계가 부가세(vaTxamt)로 잡히는
+ *        버그였다 — 이제 totaTrsAmt(총금액)로 합산한다.)
+ *    4) 납부서 3종은 `BusinessNumber`(암호문) + StartDate/EndDate(평문)를 받는다. 날짜를 안 보내면
+ *       기본 30일만 조회해 "조회된 데이터가 없습니다"가 됐다.
+ *    + 배달·카드 매출이 대부분인 음식점은 전자세금계산서가 없어 5년 매출이 0으로 보인다.
+ *      간편인증으로 받을 수 있는 **부가가치세 신고서(UTERNAAZ110/BuGaGaChiSe/SinGo)** 의
+ *      `stasAmt`(공급가액)가 사실상 유일한 연매출 근거다 → vatReturn 잡으로 수집한다.
+ *      (필드 뜻: stasAmt=공급가액, ogntxSbtrPmtTxamt=납부금액, txnrmStrtDt/EndDt=과세기간,
+ *       rtnDt=접수일 — 홈택스 신고결과 필드매핑 기준.)
+ *    + Kcomwel 보수총액(SelectBosuJeopsuList)은 BoheomYear 1개년만 받으므로 5개년을 연도별 호출한다
+ *      (빈 응답 2년 연속이면 중단 — 포인트 보호). 근로자 수는 5년치를 합쳐 중복 제거하고
+ *      대표자 본인(간편인증 성명과 동일)은 제외한다.
+ *
  *  ⚠ 2026-12-10 폴링 판정 보강
  *    - 간편인증 앱에서 승인하기 전에는 LoginCheck 가 `토큰 검증 실패`(OACX_TOKEN_ERROR)를 돌려준다.
  *      이걸 곧바로 `expired`로 분류하면 첫 폴링(12초)에서 "인증이 안 됐다"로 멈춘다.
@@ -100,7 +122,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.7-biz";
+const WORKER_VERSION = "2026-12-10.9-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -398,6 +420,33 @@ async function flatAuthPayload(session, body, extraPlain, extraEnc) {
   };
 }
 
+/**
+ * 홈택스 인증계열(mybusinessregistrations2·logincheck·uternaat32)의 정본 규격.
+ * 요청 본문이 { Auth: {…}, … } 로 감싸지고, Auth 안에서 암호화되는 것은
+ * UserName·BirthDate·UserCellphoneNumber 뿐이다(토큰·CxId·TxId·ReqTxId·PrivateAuthType 평문).
+ * 2026-12-10.9: 평면으로 보내면 오류 없이 빈 결과가 와서 사업장 목록이 0건으로 보였다.
+ */
+async function authObjectPayload(session, body, extraPlain, extraEnc) {
+  return {
+    Auth: {
+      ...(await session.encAll({
+        UserName: body.userName,
+        BirthDate: digits(body.birthDate),
+        UserCellphoneNumber: digits(body.phone)
+      })),
+      ...plainFields({
+        CxId: body.cxId,
+        PrivateAuthType: String(body.authType ?? "0"),
+        ReqTxId: body.reqTxId,
+        Token: body.token,
+        TxId: body.txId
+      })
+    },
+    ...(extraPlain || {}),
+    ...(await session.encAll(extraEnc))
+  };
+}
+
 /* ------------------------------------------------------------------ */
 /* response normalisation helpers                                      */
 /* ------------------------------------------------------------------ */
@@ -518,7 +567,7 @@ function dateText(v) {
 }
 
 const BIZ_STATUS_KEYS = ["txprStatNm", "txprStat", "txprStatCd", "statusValue", "status", "bmanStatNm", "사업자상태", "사업상태"];
-const BIZ_CLOSE_DATE_KEYS = ["clsDt", "clsbzDt", "clsbzDtlDt", "clsDate", "clsDe", "endDt", "bizEndDt", "closeDt", "폐업일자", "폐업일"];
+const BIZ_CLOSE_DATE_KEYS = ["cfbDt", "clsDt", "clsbzDt", "clsbzDtlDt", "clsDate", "clsDe", "endDt", "bizEndDt", "closeDt", "폐업일자", "폐업일"];
 const BIZ_OPEN_DATE_KEYS = ["txprDscmDt", "txprDscmDe", "bmanRgtDt", "openDt", "개업일자", "등록일자"];
 
 function firstByKey(b, names, parse) {
@@ -687,46 +736,208 @@ function emptyYear(n) {
   return { year: n, sales: 0, purchases: 0, salesCount: 0, purchaseCount: 0, cashSales: 0, cashPurchase: 0 };
 }
 
+/* ---------- 날짜·금액 파싱 도우미 (2026-12-10.9) ---------- */
+
+const pad2 = (n) => String(n).padStart(2, "0");
+function ymd(date) {
+  return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
+}
+/** 한 해 전체 범위(yyyyMMdd) */
+function yearSpan(year) {
+  return { StartDate: `${year}0101`, EndDate: `${year}1231` };
+}
+/** 여러 해를 한 번에(가장 오래된 해 1월 1일 ~ 오늘) */
+function multiYearSpan(fromYear) {
+  return { StartDate: `${fromYear}0101`, EndDate: ymd(new Date()) };
+}
+
+function lowerMap(row) {
+  const m = {};
+  if (!row || typeof row !== "object") return m;
+  for (const [k, v] of Object.entries(row)) m[String(k).toLowerCase()] = v;
+  return m;
+}
+
+/** rows 에 실제로 존재하는 첫 금액 키를 찾아 { key, maps } 를 돌려준다 */
+function amountKeyOf(rows, keys) {
+  if (!Array.isArray(rows) || !rows.length) return { key: null, maps: [] };
+  const maps = rows.map(lowerMap);
+  for (const k of keys) {
+    const kl = String(k).toLowerCase();
+    if (maps.some((m) => kl in m)) return { key: kl, maps };
+  }
+  return { key: null, maps };
+}
+
+/** 지정한 필드 우선순위대로 금액을 합산한다(추측 키 대신 실제 키만 사용) */
+function sumByKey(rows, keys) {
+  const { key, maps } = amountKeyOf(rows, keys);
+  if (!key) return { total: 0, key: null };
+  return { total: maps.reduce((a, m) => a + (toNum(m[key]) || 0), 0), key };
+}
+
+/** 행에서 연도(YYYY)를 뽑는다 — 날짜 필드 우선, 없으면 null */
+function yearOfRow(map, keys) {
+  for (const k of keys) {
+    const v = map[String(k).toLowerCase()];
+    if (v === undefined || v === null) continue;
+    const m = String(v).match(/(19|20)\d{2}/);
+    if (m) return Number(m[0]);
+  }
+  return null;
+}
+
+/** rows 를 연도별로 나눠 금액을 합산한다(날짜 필드로 귀속 연도를 정한다) */function sumByYear(rows, amountKeys, dateKeys, fallbackYear) {
+  const { key, maps } = amountKeyOf(rows, amountKeys);
+  const byYear = new Map();
+  if (!key) return { byYear, key: null, orphan: 0 };
+  let orphan = 0;
+  for (const map of maps) {
+    const y = yearOfRow(map, dateKeys) || fallbackYear || null;
+    const v = toNum(map[key]) || 0;
+    if (!y) {
+      orphan += v;
+      continue;
+    }
+    byYear.set(y, (byYear.get(y) || 0) + v);
+  }
+  return { byYear, key, orphan };
+}
+
+/** 한 해 단위 호출의 결과에서 다른 해 행을 걸러낸다(날짜가 없으면 그대로 둔다) */
+function filterByYear(rows, dateKeys, year) {
+  if (!Array.isArray(rows) || !rows.length) return rows || [];
+  let dated = 0;
+  const years = rows.map((r) => {
+    const y = yearOfRow(lowerMap(r), dateKeys);
+    if (y) dated += 1;
+    return y;
+  });
+  if (!dated) return rows;
+  return rows.filter((r, i) => years[i] === null || years[i] === year);
+}
+
+/** 응답 트리 어디에 있든 해당 이름의 노드를 찾는다(SessionMap·bmanIcmKndInqrList 등) */
+function pickDeep(node, name, depth = 0) {
+  if (!node || typeof node !== "object" || depth > 6) return null;
+  for (const [k, v] of Object.entries(node)) {
+    if (String(k).toLowerCase() === String(name).toLowerCase()) return v;
+  }
+  for (const v of Object.values(node)) {
+    const found = pickDeep(v, name, depth + 1);
+    if (found) return found;
+  }
+  return null;
+}
+
+/* 금액 필드 — 홈택스 응답의 실제 키(대소문자 무시) */
+const ETAX_AMT_KEYS = ["TotaAmt", "SumTxamt", "WTotaAmt", "SumSplCft", "TotalAmount", "SumAmount"];
+const CASH_AMT_KEYS = ["TotaTrsAmt", "SumAmount", "SplCft"];
+const NAPBU_AMT_KEYS = ["OgntxSbtrPmtTxamt", "OgntxSbtrScpmTxamt", "NapBuAmt", "NapBuGeumAk", "TaxAmt", "TotalAmount"];
+const VAT_BASE_KEYS = ["StasAmt"]; // 부가세 신고서의 공급가액(=과세표준)
+
 /** 홈택스 수집 잡 목록 (우선순위 순서) */
 function buildHometaxJobs(nowYear, years) {
   const base = "/api/v1.0/hometaxsimpleauth";
+  const oldest = years[years.length - 1] || nowYear - 4;
+  const span = multiYearSpan(oldest);
   const jobs = [
-    { key: "help", label: "종합소득세 신고도움", path: `${base}/uternaat32`, plain: { Year: String(nowYear - 1) } },
-    { key: "napbuIncome", label: "종합소득세 납부서", path: `${base}/uternaaz110/jonghabsodeugse/napbu` },
-    { key: "napbuVat", label: "부가가치세 납부서", path: `${base}/uternaaz110/bugagachise/napbu` },
-    { key: "napbuWht", label: "원천세 납부서", path: `${base}/uternaaz111/woncheonse/napbu` }
+    // 신고도움: Auth 객체 규격. Year 는 최상위 평문(1년치).
+    { key: "help", label: "종합소득세 신고도움", path: `${base}/uternaat32`, auth: "object", noBiz: true, plain: { Year: String(nowYear - 1) } },
+    // 납부서 3종: BusinessNumber(암호문) + StartDate/EndDate(평문). 날짜 없으면 30일만 본다.
+    { key: "napbuIncome", label: "종합소득세 납부서", path: `${base}/uternaaz110/jonghabsodeugse/napbu`, dates: span },
+    { key: "napbuVat", label: "부가가치세 납부서", path: `${base}/uternaaz110/bugagachise/napbu`, dates: span },
+    { key: "napbuWht", label: "원천세 납부서", path: `${base}/uternaaz111/woncheonse/napbu`, dates: span },
+    // 부가세 신고서: 배달·카드 매출 위주의 음식점에서 5년 매출을 볼 수 있는 유일한 창구(공급가액)
+    { key: "vatReturn", label: "부가가치세 신고서", path: `${base}/uternaaz110/bugagachise/singo`, dates: span }
   ];
   for (const y of years) {
-    jobs.push({ key: "sales", year: y, label: `전자세금계산서 매출 ${y}`, path: `${base}/uteetbda01/maechul`, plain: { Year: String(y) } });
-    jobs.push({ key: "purchase", year: y, label: `전자세금계산서 매입 ${y}`, path: `${base}/uteetbda01/maeib`, plain: { Year: String(y) } });
+    const r = yearSpan(y);
+    // 전자세금계산서: Year 를 받지 않고 StartDate/EndDate 만 받는다(사업자번호도 없다).
+    jobs.push({ key: "sales", year: y, label: `전자세금계산서 매출 ${y}`, path: `${base}/uteetbda01/maechul`, dates: r, noBiz: true });
+    jobs.push({ key: "purchase", year: y, label: `전자세금계산서 매입 ${y}`, path: `${base}/uteetbda01/maeib`, dates: r, noBiz: true });
   }
-  jobs.push({ key: "cashSales", label: "현금영수증 매출", path: `${base}/utecrcb013` });
-  jobs.push({ key: "cashPurchase", label: "현금영수증 매입", path: `${base}/utecrcb005` });
+  // 현금영수증: 5년치를 한 번에 받아 날짜(trsDt)로 연도를 나눈다(호출 1회 = 50P/100P).
+  jobs.push({ key: "cashSales", label: "현금영수증 매출(5년)", path: `${base}/utecrcb013`, dates: span });
+  jobs.push({ key: "cashPurchase", label: "현금영수증 매입(5년)", path: `${base}/utecrcb005`, dates: span });
   jobs.push({ key: "payroll", label: "지급명세서 제출내역", path: `${base}/atesfzaa001r04/myeongseseo/list`, optional: true });
   return jobs;
 }
 
-/** 잡 하나 실행 (재시도 포함). 결과: { job, res, attempts, sampleKeys } */
+/** 파라미터(규격) 오류인지 — 날짜 인코딩·인증 감싸기 방식을 바꿔 볼 근거 */
+const PARAM_ERROR_RE = /8801026|예기치 않은 오류|매개 변수|Base-64|길이가 잘못되었|값은 null일 수 없습니다|필수 입력/;
+function isParamError(res) {
+  if (!res || res.Status === "OK") return false;
+  const msg = String(res.TargetMessage || res.Message || "");
+  const code = Number(res.ErrorCode || 0);
+  return PARAM_ERROR_RE.test(msg) || code === 8801026 || code === 7701002;
+}
+
+/** 성공한 파라미터 방식(날짜 평문/암호문, 인증 객체/평면)을 기억해 다음 호출부터 재사용 */
+const dateModeMemo = new Map();
+const authModeMemo = new Map();
+
+/** 잡 하나의 요청 본문 */
+async function buildJobPayload(session, body, bizEnc, job, mode) {
+  const extraPlain = { ...(job.plain || {}) };
+  const extraEnc = {};
+  if (job.dates) {
+    Object.assign(mode.dateMode === "enc" ? extraEnc : extraPlain, job.dates);
+  }
+  if (job.noBiz) {
+    if (job.auth === "object" && mode.authMode === "object") return authObjectPayload(session, body, extraPlain, extraEnc);
+    return flatAuthPayload(session, body, extraPlain, extraEnc);
+  }
+  if (job.auth === "object" && mode.authMode === "object") {
+    return authObjectPayload(session, body, extraPlain, { ...(bizEnc || {}), ...extraEnc });
+  }
+  return flatAuthPayload(session, body, extraPlain, { ...(bizEnc || {}), ...extraEnc });
+}
+
+/** 잡 하나 실행 (규격 대체 방식 1회 + 일시 오류 1회 재시도). */
 async function runSingleJob(session, body, bizEnc, job) {
-  let payload;
-  try {
-    payload = await flatAuthPayload(session, body, job.plain, bizEnc);
-  } catch (e) {
-    return { job, res: { Status: "ERROR", Message: e.message }, attempts: 0 };
-  }
-  let res = null;
+  let dateMode = job.dates ? (dateModeMemo.get(job.path) || "plain") : "plain";
+  let authMode = job.auth === "object" ? (authModeMemo.get(job.path) || "object") : "flat";
   let attempts = 0;
-  for (let i = 1; i <= 2; i++) {
-    attempts = i;
+
+  const trySend = async (mode) => {
+    attempts += 1;
     try {
-      res = await sendTilko(session, job.path, payload);
+      const payload = await buildJobPayload(session, body, bizEnc, job, mode);
+      return await sendTilko(session, job.path, payload);
     } catch (e) {
-      res = { Status: "ERROR", Message: `네트워크 오류: ${e.message}` };
+      return { Status: "ERROR", Message: `네트워크 오류: ${e.message}` };
     }
-    if (res.Status === "OK") break;
-    if (i === 2 || !isRetryable(res)) break;
-    await sleep(500 + Math.floor(Math.random() * 400));
+  };
+
+  let res = await trySend({ dateMode, authMode });
+
+  // 규격 오류면 방식을 한 번만 바꿔 본다(성공한 방식은 기억한다).
+  if (isParamError(res)) {
+    if (job.dates) {
+      const alt = dateMode === "plain" ? "enc" : "plain";
+      const r2 = await trySend({ dateMode: alt, authMode });
+      if (r2.Status === "OK") {
+        dateModeMemo.set(job.path, alt);
+        dateMode = alt;
+        res = r2;
+      }
+    } else if (job.auth === "object") {
+      const alt = authMode === "object" ? "flat" : "object";
+      const r2 = await trySend({ dateMode, authMode: alt });
+      if (r2.Status === "OK") {
+        authModeMemo.set(job.path, alt);
+        authMode = alt;
+        res = r2;
+      }
+    }
   }
+
+  for (let i = 0; i < 1 && res.Status !== "OK" && isRetryable(res); i++) {
+    await sleep(500 + Math.floor(Math.random() * 400));
+    res = await trySend({ dateMode, authMode });
+  }
+
   let sampleKeys = null;
   if (res?.Status === "OK") {
     const rows = findArray(res);
@@ -786,12 +997,35 @@ async function runHometaxJobs(session, body, bizEnc, jobs, prefetched = {}, conc
   return results;
 }
 
+/**
+ * 홈택스 인증계열(사업장 목록·승인확인) 호출 — Auth 객체 규격이 정본이고,
+ * 규격 오류가 나면 평면 방식으로 한 번 바꿔 보고 성공한 쪽을 기억한다.
+ */
+async function sendHometaxAuthFamily(session, body, path) {
+  let mode = authModeMemo.get(path) || "object";
+  const build = async (m) =>
+    m === "object" ? authObjectPayload(session, body, {}, {}) : flatAuthPayload(session, body, {}, {});
+
+  let res = await sendTilko(session, path, await build(mode));
+  if (isParamError(res)) {
+    const alt = mode === "object" ? "flat" : "object";
+    const r2 = await sendTilko(session, path, await build(alt));
+    if (r2.Status === "OK") {
+      authModeMemo.set(path, alt);
+      return r2;
+    }
+  }
+  return res;
+}
+
 /** 사업자번호가 필요 없는 첫 호출(신고도움)로 인증 상태를 최종 확인 */
 async function probeHometaxAuth(session, body, nowYear) {
   const job = {
     key: "help",
     label: "종합소득세 신고도움",
     path: "/api/v1.0/hometaxsimpleauth/uternaat32",
+    auth: "object",
+    noBiz: true,
     plain: { Year: String(nowYear - 1) }
   };
   return runSingleJob(session, body, {}, job);
@@ -829,8 +1063,15 @@ function buildHometaxNotes(diagnostics, { nowYear }) {
 
   if (emptyData.length) {
     notes.push(
-      `${emptyData.length}건은 해당 연도 자료(전자세금계산서 발행·수취 내역 등)가 없어 빈 결과로 돌아왔습니다(사이트 응답 오류 문구). 발행 내역이 있는 연도는 집계에 반영됩니다.`
+      `${emptyData.length}건은 해당 연도 자료(전자세금계산서 발행·수취 내역 등)가 없어 빈 결과로 돌아왔습니다(사이트 응답 문구). 발행 내역이 있는 연도는 집계에 반영됩니다.`
     );
+  }
+  // 배달·카드 매출 위주 업종은 전자세금계산서가 없어 매출이 0처럼 보인다 — 무엇을 근거로 했는지 밝힌다.
+  const vatDoc = diagnostics.find((d) => d.key === "vatReturn");
+  if (vatDoc && vatDoc.ok && (vatDoc.rows || 0) > 0) {
+    notes.push("연도별 매출은 부가가치세 신고서의 공급가액(사업자가 신고한 값)을 우선 적용했습니다. 카드·배달 매출이 대부분인 업종은 이 값이 실제 매출에 가장 가깝습니다.");
+  } else if (vatDoc && !vatDoc.ok) {
+    notes.push("부가가치세 신고서를 가져오지 못해 매출은 전자세금계산서·현금영수증 거래자료 합계로만 계산했습니다.");
   }
 
   if (hard.length) {
@@ -862,7 +1103,7 @@ function buildHometaxNotes(diagnostics, { nowYear }) {
 
   const payroll = diagnostics.find((d) => d.key === "payroll");
   if (payroll && !payroll.ok && !payroll.skipped) {
-    if (payroll.http === 404) notes.push("지급명세서 제출내역 API는 이 계정에서 열려 있지 않습니다(HTTP 404). 필요하면 틸코 고객센터(1670-2822)에 문의하세요.");
+    if (payroll.http === 404) notes.push("홈택스 지급명세서 제출내역 API는 이 틸코 계약에서 열려 있지 않습니다(HTTP 404). 근로자·보수내역은 고용·산재토탈서비스(2단계) 보수총액 신고내역으로 채웁니다.");
     else if (payroll.message) notes.push("지급명세서 제출내역 조회 실패: " + payroll.message);
   }
 
@@ -898,28 +1139,57 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   }
   const resOf = (k) => byKey[k]?.res;
 
+  // 현금영수증·부가세 신고서는 5년치를 한 번에 받아 날짜 필드로 연도를 나눈다.
+  const cashSalesRows = findArray(resOf("cashSales")) || [];
+  const cashPurchaseRows = findArray(resOf("cashPurchase")) || [];
+  const cashSalesByYear = sumByYear(cashSalesRows, CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
+  const cashPurchaseByYear = sumByYear(cashPurchaseRows, CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
+  const cashSalesTotal = sumByKey(cashSalesRows, CASH_AMT_KEYS);
+  const cashPurchaseTotal = sumByKey(cashPurchaseRows, CASH_AMT_KEYS);
+
+  // 부가세 신고서: 행의 stasAmt = 공급가액(과세표준). 음식점·소매업처럼 카드·배달 매출이
+  // 대부분이라 전자세금계산서가 없는 업종은 이 값이 사실상 유일한 연매출 근거다.
+  const vatRows = findArray(resOf("vatReturn")) || [];
+  const vatByYear = sumByYear(vatRows, VAT_BASE_KEYS, ["txnrmStrtDt", "txnrmEndDt", "rtnDt", "sbmsYm"]);
+
   const yearRows = years.map((y) => {
     const row = emptyYear(y);
     const s = byKey["sales:" + y];
     const p = byKey["purchase:" + y];
-    const sRows = findArray(s?.res) || [];
-    const pRows = findArray(p?.res) || [];
+    const sRows = filterByYear(findArray(s?.res) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const pRows = filterByYear(findArray(p?.res) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const sSum = sumByKey(sRows, ETAX_AMT_KEYS);
+    const pSum = sumByKey(pRows, ETAX_AMT_KEYS);
     row.salesCount = sRows.length;
     row.purchaseCount = pRows.length;
-    row.sales = sumAmount(sRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "TotalPrice", "HapGyeGeumAk"]);
-    row.purchases = sumAmount(pRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "TotalPrice", "HapGyeGeumAk"]);
+    row.sales = sSum.total;
+    row.purchases = pSum.total;
+    row.salesAmountKey = sSum.key;
+    row.purchaseAmountKey = pSum.key;
+    row.cashSales = cashSalesByYear.byYear.get(y) || 0;
+    row.cashPurchase = cashPurchaseByYear.byYear.get(y) || 0;
+    row.vatBase = vatByYear.byYear.get(y) || 0; // 부가세 신고 공급가액
     row.salesStatus = s?.res?.Status || null;
     row.purchaseStatus = p?.res?.Status || null;
     return row;
   });
 
-  const cashSalesRows = findArray(resOf("cashSales")) || [];
-  const cashPurchaseRows = findArray(resOf("cashPurchase")) || [];
-  const cashSalesTotal = sumAmount(cashSalesRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "TotalPrice"]);
-  const cashPurchaseTotal = sumAmount(cashPurchaseRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "TotalPrice"]);
+  // 연도별 매출 = max(신고된 공급가액, 전자세금계산서+현금영수증)
+  //  · 홈택스는 카드·배달 매출을 개별 내역으로 주지 않으므로, 신고 공급가액이 있는 해는
+  //    그 값을 매출 근거로 쓰고(사업자가 직접 신고한 숫자), 없으면 거래자료 합계로 보충한다.
+  for (const row of yearRows) {
+    const etaxCash = (row.sales || 0) + (row.cashSales || 0);
+    const declared = row.vatBase || 0;
+    row.revenue = Math.max(etaxCash, declared);
+    row.revenueSource = declared > etaxCash ? "vatReturn" : etaxCash > 0 ? "etaxCash" : null;
+  }
 
-  // 납부서: 금액 필드를 합산하고 PDF 동봉 여부를 기록
+  const salesTotal = yearRows.reduce((a, r) => a + (r.revenue || 0), 0);
+  const purchaseTotal = yearRows.reduce((a, r) => a + (r.purchases || 0), 0);
+
+  // 납부서: 납부금액(ogntxSbtrPmtTxamt)을 연도별로 합산하고 PDF 동봉 여부를 기록
   const taxDocs = {};
+  const taxByYear = new Map();
   let taxPaidTotal = 0;
   for (const [key, label] of [
     ["napbuIncome", "종합소득세 납부서"],
@@ -928,24 +1198,30 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   ]) {
     const res = resOf(key);
     const rows = findArray(res) || [];
-    const amount = sumAmount(rows, ["NapBuAmt", "NapBuGeumAk", "TaxAmt", "TotalAmount", "Amount", "Amt", "NapBuSeak"]);
+    const paid = sumByKey(rows, NAPBU_AMT_KEYS);
+    const byYear = sumByYear(rows, NAPBU_AMT_KEYS, ["rtnDt", "sbmsYm", "txnrmStrtDt", "pymnYm"]);
     taxDocs[key] = {
       label,
       status: res?.Status || null,
       errorCode: res?.ErrorCode ?? null,
       message: cleanMessage(res?.TargetMessage || res?.Message) || null,
       count: rows.length,
-      amount,
+      amount: paid.total,
+      amountKey: paid.key,
+      byYear: Object.fromEntries(byYear.byYear),
       hasPdf: hasPdf(res)
     };
-    taxPaidTotal += amount;
+    taxPaidTotal += paid.total;
+    for (const [y, v] of byYear.byYear) taxByYear.set(y, (taxByYear.get(y) || 0) + v);
   }
+  for (const row of yearRows) row.taxPaid = taxByYear.get(row.year) || 0;
 
+  // 신고도움: 기장의무·경비율 + 홈택스 세션의 사업자 정보(상호·사업자번호·상태·폐업일)
   const helpRes = resOf("help");
-  const helpRows = findArray(helpRes) || [];
-  const help = helpRows[0] || (typeof helpRes?.Result === "object" ? helpRes.Result : null);
+  const help = summarizeIncomeTaxHelp(helpRes, nowYear);
+
   const payrollRows = findArray(resOf("payroll")) || [];
-  const payrollTotal = sumAmount(payrollRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "JigeubGeumAk"]);
+  const payrollTotal = sumByKey(payrollRows, ["JigeubGeumAk", "TotalAmount", "SumAmount", "Amount"]).total;
 
   const diagnostics = results.map((r) => ({
     key: r.job.key,
@@ -961,6 +1237,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     attempts: r.attempts,
     skipped: Boolean(r.skipped),
     empty: Boolean(r.emptyLike),
+    rows: (findArray(r.res) || []).length,
     keys: r.sampleKeys
   }));
 
@@ -969,19 +1246,30 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   return {
     ok: true,
     years: yearRows,
-    cash: { sales: cashSalesTotal, purchase: cashPurchaseTotal, salesCount: cashSalesRows.length, purchaseCount: cashPurchaseRows.length },
+    salesTotal,
+    purchaseTotal,
+    cash: {
+      sales: cashSalesTotal.total,
+      purchase: cashPurchaseTotal.total,
+      salesCount: cashSalesRows.length,
+      purchaseCount: cashPurchaseRows.length,
+      amountKey: cashSalesTotal.key
+    },
+    vatReturn: {
+      status: resOf("vatReturn")?.Status || null,
+      count: vatRows.length,
+      amountKey: vatByYear.key,
+      total: [...vatByYear.byYear.values()].reduce((a, b) => a + b, 0)
+    },
     taxDocs,
     taxPaidTotal,
-    help: help
-      ? {
-          year: help.year || String(nowYear - 1),
-          bookingDuty: help.bookingDutyGubun || null,
-          expenseRate: help.appRatio || null,
-          taxGuideType: help.taxGuideType || null,
-          hasPdf: hasPdf(helpRes)
-        }
-      : null,
-    payroll: { count: payrollRows.length, total: payrollTotal, status: resOf("payroll")?.Status || null },
+    help,
+    payroll: {
+      count: payrollRows.length,
+      total: payrollTotal,
+      status: resOf("payroll")?.Status || null,
+      available: resOf("payroll")?.Status === "OK"
+    },
     summary: {
       total: diagnostics.length,
       ok: diagnostics.filter((d) => d.ok).length,
@@ -991,6 +1279,36 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     diagnostics,
     notes
   };
+}
+
+/** 종합소득세 신고도움 응답 정리 — 기장의무·경비율·사업자 상태 */
+function summarizeIncomeTaxHelp(res, nowYear) {
+  if (!res || res.Status !== "OK") return null;
+  const session = pickDeep(res, "SessionMap") || {};
+  const icm = pickDeep(res, "bmanIcmKndInqrList");
+  const first = Array.isArray(icm) ? icm[0] : icm && typeof icm === "object" ? icm : null;
+  const sm = lowerMap(session);
+  const f = lowerMap(first);
+  const pick = (m, keys) => {
+    for (const k of keys) {
+      const v = textOf(m[String(k).toLowerCase()]);
+      if (v) return v;
+    }
+    return null;
+  };
+  const out = {
+    year: String(nowYear - 1),
+    bookingDuty: pick(f, ["bkpDutyClCdNm"]),
+    expenseRate: pick(f, ["baseXpsrtGnrlRte", "smplXpsrtGnrlRte", "baseXpsrtMhRte"]),
+    taxGuideType: pick(f, ["gdncKndCdNm", "gdncTypeCd"]),
+    bizName: pick(sm, ["txprNm", "tnmNm"]),
+    bizNo: pick(sm, ["tin", "txprDscmNo"]),
+    bizStatusCd: pick(sm, ["bmanStatCd"]),
+    closedDate: dateText(sm["cfbdt"]),
+    addr: pick(sm, ["adr"]),
+    hasPdf: hasPdf(res)
+  };
+  return Object.values(out).some((v) => v && v !== String(nowYear - 1)) ? out : null;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1013,7 +1331,10 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
   let min = 0;
   let max = 0;
 
-  const salesTotal = years.reduce((a, y) => a + (y.sales || 0), 0) + (Number(cashSales) || 0);
+  // 연도행에 revenue(신고 공급가액/거래자료 중 큰 값)가 있으면 그것을 쓴다 —
+  // cashSales 를 또 더하면 이중 계산이 된다.
+  const hasRevenue = years.some((y) => y && y.revenue !== undefined && y.revenue !== null);
+  const salesTotal = years.reduce((a, y) => a + (Number(y.revenue) || 0), 0) + (hasRevenue ? 0 : Number(cashSales) || 0);
   const purchaseTotal = years.reduce((a, y) => a + (y.purchases || 0), 0);
 
   // 수집된 자료가 전혀 없으면 금액을 만들지 않는다.
@@ -1110,6 +1431,28 @@ function comwelFlags(body) {
     group: String(body.userGroupFlag || "1"),
     individual: String(body.individualFlag || "1")
   };
+}
+
+/**
+ * 근로자 목록(근로자고용정보 + 보수총액 명세)에서 사람을 세어 중복을 제거한다.
+ *  - 이름(NM / GEUNROJA_NM) + 주민번호(RGNO / GEUNROJA_RGNO) 기준
+ *  - 간편인증 성명과 같은 행(대표자 본인)은 근로자가 아니므로 뺀다.
+ *  - 5개년 보수총액 명세를 모두 넣으면 “5년 동안 이 사업장에 신고된 사람”이 된다.
+ */
+function countDistinctEmployees(rowSets, ownerName) {
+  const owner = String(ownerName || "").replace(/\s+/g, "");
+  const seen = new Set();
+  for (const rows of rowSets || []) {
+    for (const row of rows || []) {
+      const m = lowerMap(row);
+      const nm = textOf(m["nm"]) || textOf(m["geunrojanm"]) || null;
+      if (!nm) continue;
+      if (owner && nm.replace(/\s+/g, "") === owner) continue;
+      const rg = textOf(m["rgno"]) || textOf(m["geunroja_rgno"]) || "";
+      seen.add(nm + "|" + rg);
+    }
+  }
+  return seen.size;
 }
 
 /** 빈 값은 아예 보내지 않는다(틸코가 빈 문자열도 파라미터로 읽는다) */
@@ -1272,6 +1615,7 @@ function tilkoDiag(res) {
  * 틸코 오류 응답을 화면 문구로 (내부 키·원문 차단) */
 function tilkoErr(res) {
   if (!res) return null;
+  if (res.Status === "OK") return cleanMessage(res.TargetMessage || res.Message) || null;
   return safeCustomerMessage(res.TargetMessage || res.Message, "자료를 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.");
 }
 
@@ -1395,7 +1739,14 @@ export default {
           comwel_poll_max: 8,
           comwel_check_retry: 3,            // 확인 중 미승인이면 4초 간격 3회 재확인(중단 없음)
           auto_chain: true,
-          biz_status: true
+          biz_status: true,
+          hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
+          hometax_dates_plain: true,        // StartDate/EndDate 평문 + 실패 시 암호문 대체 재시도
+          hometax_date_range: "5y",         // 5년 단위(전자세금계산서는 연도별)
+          hometax_vat_return: true,         // 부가세 신고서 공급가액(stasAmt) → 연도별 매출 근거
+          hometax_amount_keys: ["TotaAmt", "ogntxSbtrPmtTxamt", "totaTrsAmt", "stasAmt"],
+          comwel_payroll_years: YEARS_BACK, // 보수총액 신고내역 보험년도별 조회(빈 2년 연속이면 중단)
+          comwel_employee_distinct: true    // 5년 합산 중복 제거 + 대표자 본인 제외
         }
       });
     }
@@ -1474,7 +1825,7 @@ export default {
           bizStatus = "CACHED";
           bizSource = "cache";
         } else {
-          const bizRes = await sendTilko(session, "/api/v1.0/hometaxsimpleauth/mybusinessregistrations2", await flatAuthPayload(session, body));
+          const bizRes = await sendHometaxAuthFamily(session, body, "/api/v1.0/hometaxsimpleauth/mybusinessregistrations2");
           const cls = classifyAuthRes(bizRes);
           bizStatus = bizRes?.Status || null;
           bizHttp = bizRes?._http ?? null;
@@ -1491,7 +1842,7 @@ export default {
         // 2) 사업장 목록으로 판정이 안 되면 완료여부 확인 (v1.0, 20P).
         //    미승인 세션이면 HTTP 500 만 오고 사유가 없어 "확인 불가"로 남긴다.
         if (authState === "unknown") {
-          const checkRes = await sendTilko(session, "/api/v1.0/hometaxsimpleauth/logincheck", await flatAuthPayload(session, body));
+          const checkRes = await sendHometaxAuthFamily(session, body, "/api/v1.0/hometaxsimpleauth/logincheck");
           const cls = classifyAuthRes(checkRes);
           const msg = cleanMessage(checkRes.TargetMessage || checkRes.Message);
           if (cls === "ok") authState = "ok";
@@ -1527,7 +1878,7 @@ export default {
         } else {
           bizSource = bizSource === "cache" ? "cache" : "hometax";
         }
-        const selectedBiz =
+        let selectedBiz =
           selected ||
           (bizNo
             ? {
@@ -1585,6 +1936,34 @@ export default {
         }
 
         const collected = await collectHometax(session, body, bizNo, { prefetched });
+
+        // 사업장 목록이 비었으면 신고도움(홈택스 세션)의 사업자 정보로 상호·상태·폐업일을 채운다.
+        if (!(bizSummary.allBiz || []).length && collected.help) {
+          const h = collected.help;
+          if (!bizSummary.bizName && h.bizName) bizSummary.bizName = h.bizName;
+          if (!bizSummary.bizNo && h.bizNo) bizSummary.bizNo = digits(h.bizNo) || h.bizNo;
+          if (!bizSummary.addr && h.addr) bizSummary.addr = h.addr;
+          if (h.bizName || h.bizNo) {
+            bizSummary.bizStatusNote = h.closedDate
+              ? "홈택스 사업장목록 응답 없음 · 신고도움 세션 기준 폐업(" + h.closedDate + ")"
+              : "홈택스 사업장목록 응답 없음 · 신고도움 세션으로 상호 확인(상태 미확인)";
+            bizSummary.source = "session";
+          }
+          if (h.closedDate) {
+            bizSummary.bizClosed = true;
+            bizSummary.bizClosedDate = h.closedDate;
+            bizSummary.bizStatus = "폐업";
+          }
+          if (selectedBiz) {
+            selectedBiz.bizName = selectedBiz.bizName || bizSummary.bizName;
+            selectedBiz.bizClosed = selectedBiz.bizClosed ?? bizSummary.bizClosed;
+            selectedBiz.bizClosedDate = selectedBiz.bizClosedDate || bizSummary.bizClosedDate;
+            selectedBiz.bizStatus = selectedBiz.bizStatus || bizSummary.bizStatus;
+            selectedBiz.bizStatusNote = bizSummary.bizStatusNote;
+          } else if (bizNo) {
+            selectedBiz = { bizNo, ...bizSummary };
+          }
+        }
 
         const employeesInput = Number(body.employees || 0);
         const youthInput = Number(body.youthEmployees || 0);
@@ -1784,17 +2163,54 @@ export default {
         );
         const workerRows = findArray(worker) || [];
 
-        // 3) 보수총액 신고내역 (100P) — BoheomYear(YYYY) 필수(평문)
+        // 3) 보수총액 신고내역 (100P/년) — BoheomYear(YYYY)는 한 해만 받으므로 5개년을 연도별로 조회한다.
+        //    빈 응답이 2년 연속이면 그 앞은 더 볼 필요가 없다고 보고 중단한다(포인트 보호).
         const boheomYear = digits(body.boheomYear) || String(new Date().getFullYear() - 1);
-        const payroll = await comwelDataCall(
-          env.TILKO_API_KEY,
-          body,
-          "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList",
-          { BoheomYear: boheomYear },
-          commonEnc,
-          bosuExplicit
+        const nowY = new Date().getFullYear();
+        const payrollYears = [];
+        let payroll = null;
+        let emptyStreak = 0;
+        const yearsToTry = [];
+        for (let y = nowY - 1; y >= nowY - YEARS_BACK; y--) yearsToTry.push(String(y));
+        for (const y of yearsToTry) {
+          const r = await comwelDataCall(
+            env.TILKO_API_KEY,
+            body,
+            "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList",
+            { BoheomYear: y },
+            commonEnc,
+            bosuExplicit
+          );
+          const rows = findArray(r) || [];
+          payrollYears.push({
+            year: Number(y),
+            rows,
+            count: rows.length,
+            total: sumByKey(rows, ["GYB_NYEONGGAN_BOSU_CHONGAK", "SJB_NYEONGGAN_BOSU_CHONGAK", "GY_BOSU_CHONGAK_M1_3", "SJB_BOSU_CHONGAK"]).total,
+            status: r.Status || null,
+            errorCode: r.ErrorCode ?? null,
+            message: tilkoErr(r)
+          });
+          if (!payroll) payroll = r;
+          else if (r.Status === "OK" && payroll.Status !== "OK") payroll = r;
+          if (isAuthPending(r)) break; // 토큰 만료·미승인이면 더 호출하지 않는다
+          if (rows.length === 0) {
+            emptyStreak += 1;
+            if (emptyStreak >= 2) break;
+          } else {
+            emptyStreak = 0;
+          }
+          await sleep(200);
+        }
+        // 화면·응답 호환용: 가장 최근 연도 결과
+        const payrollRows = payrollYears.length ? payrollYears[0].rows : [];
+        const boheomYearLatest = payrollYears.length ? String(payrollYears[0].year) : boheomYear;
+
+        // 근로자 수: 근로자고용정보 + 5년 보수총액 명세의 성명을 합해 중복 제거(대표자 본인 제외)
+        const employeeCount = countDistinctEmployees(
+          [workerRows, ...payrollYears.map((p) => p.rows)],
+          body.userName
         );
-        const payrollRows = findArray(payroll) || [];
 
         if (isAuthPending(worker) || isAuthPending(payroll)) {
           return json({
@@ -1846,9 +2262,11 @@ export default {
         return json({
           ok: true,
           authenticated: true,
+          employeeCount,
           workers: {
             rows: workerRows.slice(0, 300),
             count: workerRows.length,
+            employeeCount,
             status: worker.Status || null,
             errorCode: worker.ErrorCode || null,
             message: tilkoErr(worker)
@@ -1856,11 +2274,20 @@ export default {
           payroll: {
             rows: payrollRows.slice(0, 300),
             count: payrollRows.length,
-            total: sumAmount(payrollRows, ["TotalAmount", "SumAmount", "Amount", "Amt", "BosuChongAek", "SJB_NYEONGAN_BOSU_CHONGAK", "GYB_NYEONGAN_BOSU_CHONGAK"]),
-            boheomYear,
+            total: payrollYears.length ? payrollYears[0].total : 0,
+            boheomYear: boheomYearLatest,
             status: payroll.Status || null,
             errorCode: payroll.ErrorCode || null,
-            message: tilkoErr(payroll)
+            message: tilkoErr(payroll),
+            // 5년 보수총액 신고내역 (연도별)
+            years: payrollYears.map((p) => ({
+              year: p.year,
+              count: p.count,
+              total: p.total,
+              status: p.status,
+              errorCode: p.errorCode,
+              message: p.message
+            }))
           }
         });
       } catch (err) {
