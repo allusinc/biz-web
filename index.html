@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.10" />
+  <meta name="build" content="2026-12-10.11" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -911,6 +911,14 @@
 
     <div id="liveError" class="error-msg hidden"></div>
 
+    <div style="margin-top:14px;padding:12px 14px;border:1.5px dashed var(--border);border-radius:12px;background:#f8fafc;">
+      <label for="liveStaffCode" style="display:block;font-size:13px;font-weight:700;margin-bottom:5px;">담당자 코드 <span class="req">*</span></label>
+      <input type="password" id="liveStaffCode" autocomplete="off" placeholder="담당자에게 받은 코드" oninput="onStaffCodeInput(this)" style="width:100%;padding:11px 13px;border:1.5px solid var(--border);border-radius:10px;font-size:14.5px;letter-spacing:1px;" />
+      <div style="font-size:12px;color:var(--muted);margin-top:6px;line-height:1.6;">
+        담당자 코드를 입력해야만 조회가 진행됩니다. 코드가 없으면 조회를 시작할 수 없습니다.
+      </div>
+    </div>
+
     <button type="button" id="liveAuthBtn" onclick="requestHometaxAuth()" style="width:100%;margin-top:16px;padding:14px;border:none;border-radius:12px;background:var(--navy);color:#fff;font-size:15px;font-weight:700;cursor:pointer;">
       간편인증 요청하기
     </button>
@@ -1643,6 +1651,24 @@
     }
   })();
 
+  /** 담당자 코드 — 입력값만 메모리에 둔다(저장하지 않는다) */
+  let liveStaffCode = "";
+  function staffCodeValue() {
+    const el = document.getElementById("liveStaffCode");
+    return String((el && el.value) || liveStaffCode || "").trim();
+  }
+  function staffHeaders() {
+    const code = staffCodeValue();
+    return code ? { "X-Staff-Code": code } : {};
+  }
+  function onStaffCodeInput(el) {
+    liveStaffCode = String((el && el.value) || "").trim();
+    const errEl = document.getElementById("liveError");
+    if (liveStaffCode && errEl && /담당자 코드/.test(errEl.textContent || "")) {
+      errEl.classList.add("hidden");
+    }
+  }
+
   function selectAuthType(btn) {
     document.querySelectorAll(".auth-chip").forEach(b => b.classList.remove("selected"));
     btn.classList.add("selected");
@@ -1652,6 +1678,13 @@
   async function requestHometaxAuth() {
     const errEl = document.getElementById("liveError");
     errEl.classList.add("hidden");
+    const staffCode = staffCodeValue();
+    if (!staffCode) {
+      errEl.textContent = "담당자 코드를 입력해 주세요. 담당자 코드가 있어야 조회(간편인증)가 진행됩니다.";
+      errEl.classList.remove("hidden");
+      document.getElementById("liveStaffCode").focus();
+      return;
+    }
     const userName = document.getElementById("liveName").value.trim();
     const juminDigits = document.getElementById("liveJumin").value.replace(/[^0-9]/g, "");
     const birthDate = juminToBirth8(juminDigits);
@@ -1682,8 +1715,8 @@
     try {
       const res = await fetch("/api/hometax/auth", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ authType: liveAuthType, userName, birthDate, phone })
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
+        body: JSON.stringify({ authType: liveAuthType, userName, birthDate, phone, staffCode })
       });
       const json = await res.json();
       if (!json.ok || !json.auth) {
@@ -1736,8 +1769,8 @@
     try {
       const res = await fetch("/api/hometax/check", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...liveSession, bizNo: liveBizNoValue() })
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
+        body: JSON.stringify({ ...liveSession, bizNo: liveBizNoValue(), staffCode: staffCodeValue() })
       });
       const data = await res.json();
       if (!data.ok || !data.authenticated) {
@@ -1762,6 +1795,7 @@
   let lastLiveData = null;
   let liveEmployees = null;
   let liveYouth = null;
+  let liveWorkerNames = "";
   let liveMetro = true;
   let comwelSession = null;
   let liveSavedSession = null;
@@ -1826,9 +1860,11 @@
     return s;
   }
 
-  /** 근로자 인원 한 줄 (청년 0명 / 그 외 1명) */
-  function sheetWorkers(youth, general) {
-    return "청년 " + (Number(youth) || 0) + "명 / 그 외 " + Math.max(Number(general) || 0, 0) + "명";
+  /** 근로자 인원 한 줄 (청년 0명 / 그 외 1명) + 이름·근무기간 */
+  function sheetWorkers(youth, general, names) {
+    const base = "청년 " + (Number(youth) || 0) + "명 / 그 외 " + Math.max(Number(general) || 0, 0) + "명";
+    const list = String(names || "").trim();
+    return list ? base + " | " + list : base;
   }
 
   function fmtWon(n) {
@@ -1890,7 +1926,7 @@
       ? "기장의무 " + (help.bookingDuty || "-") + " · 추계경비율 " + (help.expenseRate || "-") + " · 귀속 " + (help.year || "-")
       : "";
     const workersText = liveEmployees
-      ? sheetWorkers(liveYouth, liveEmployees - (liveYouth || 0))
+      ? sheetWorkers(liveYouth, liveEmployees - (liveYouth || 0), liveWorkerNames)
       : "미확인";
     // 조회상태는 한눈에 보이는 요약만 — 실패한 API 이름을 줄줄이 적지 않는다.
     const statusText = !d.summary
@@ -1918,6 +1954,10 @@
     if (failLines.length) noteText = "실패 " + failed.length + "건 — " + failLines.join(" / ");
     if (partialYears.length) noteText += (noteText ? " · " : "") + "일부 연도만 반영: " + partialYears.join(", ");
     if (dateFallback.length) noteText += (noteText ? " · " : "") + "기간 지정 거부로 기본기간만: " + dateFallback.join(", ");
+    // API별 상태·행 수·첫 행 키 한 줄 — 다음 실행에서 "행이 0개인지·오류인지"를 시트만 보고 판별한다.
+    // (고객 화면에는 보이지 않는다. worker 가 만든 diagLine 을 그대로 쓴다.)
+    if (d.diagLine) noteText += (noteText ? " · " : "") + d.diagLine;
+    // 근로자 이름·근무기간은 '근로자인원'欄에 들어가므로 비고에서는 뺀다.
 
     // 사업자 상태(계속/휴업/폐업) — 폐업 사업장도 경정청구 대상이라 시트에 따로 남긴다.
     const bizState = bizStateOf(data);
@@ -2092,9 +2132,10 @@
     try {
       const res = await fetch("/api/hometax/check", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
         body: JSON.stringify({
           ...liveSession,
+          staffCode: staffCodeValue(),
           bizNo,
           skipBizList: true,
           bizMeta: (lastLiveData && lastLiveData.bizSummary && lastLiveData.bizSummary.allBiz) || []
@@ -2252,8 +2293,9 @@
     try {
       const res = await fetch("/api/comwel/auth", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
         body: JSON.stringify({
+          staffCode: staffCodeValue(),
           authType: liveSession.authType,
           userName: liveSession.userName,
           birthDate: liveSession.birthDate,
@@ -2293,8 +2335,8 @@
     try {
       const res = await fetch("/api/comwel/status", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(comwelSession)
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
+        body: JSON.stringify(Object.assign({}, comwelSession, { staffCode: staffCodeValue() }))
       });
       const data = await res.json();
       // 그 사이 새 인증을 요청했거나 수동 확인이 시작됐으면 이 응답은 버린다(중복 과금 방지).
@@ -2373,8 +2415,8 @@
       }
       const res = await fetch("/api/comwel/check", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({}, comwelSession, { bizNo: bizNo }))
+        headers: { "Content-Type": "application/json", ...staffHeaders() },
+        body: JSON.stringify(Object.assign({}, comwelSession, { bizNo: bizNo, staffCode: staffCodeValue() }))
       });
       const data = await res.json();
       if (epoch !== comwelEpoch) return;   // 새 인증 요청이 들어왔으면 이 응답은 버린다
@@ -2440,6 +2482,8 @@
       const workerCount = Number(data.employeeCount) > 0
         ? Number(data.employeeCount)
         : countWorkers(workers.rows || []);
+      // 근로자 이름·근무기간(입사~퇴사) — 서버가 만든 한 줄 요약을 시트·화면에 그대로 쓴다.
+      liveWorkerNames = String(workers.summaryText || "").trim();
       if (workerCount > 0) {
         liveEmployees = workerCount;
         liveYouth = Math.min(liveYouth || 0, workerCount);
@@ -2455,7 +2499,11 @@
         showAuth: false,
         note: workerCount > 0
           ? '<span style="color:var(--green);font-weight:700;">✅ 근로자 내역 확인 완료 · ' + workerCount + "명" +
-            (yoy.length ? " (보험년도 " + yoy.length + "개년)" : "") + "</span><div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
+            (yoy.length ? " (보험년도 " + yoy.length + "개년)" : "") + "</span>" +
+            (liveWorkerNames
+              ? '<div style="margin-top:4px;font-size:12px;color:var(--muted);line-height:1.6;word-break:keep-all;">' + esc(liveWorkerNames) + "</div>"
+              : "") +
+            "<div style='margin-top:2px;'>예상 환급 구간에 반영했습니다.</div>"
           : '<span>조회된 근로자 내역이 없습니다. 담당 세무사가 직접 확인합니다.</span>'
       });
 
