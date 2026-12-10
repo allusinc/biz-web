@@ -531,15 +531,15 @@ async function flatAuthPayload(session, body, extraPlain, extraEnc) {
  * 2026-12-10.9: 평면으로 보내면 오류 없이 빈 결과가 와서 사업장 목록이 0건으로 보였다.
  */
 async function authObjectPayload(session, body, extraPlain, extraEnc, opts = {}) {
+  // 휴대폰 필드 이름: 문서 표기는 `UserCellphone`, 계정·API에 따라 `UserCellphoneNumber` 만 통한다.
+  // "alias" | "number" | "both" 로 명시해 보낸다(두 필드를 다 보내면 STRICT 한 API는 8801026).
+  const phoneMode = opts.phoneFields || (opts.phoneAlias ? "both" : "number");
   const ident = await session.encAll({
     UserName: body.userName,
-    BirthDate: digits(body.birthDate),
-    UserCellphoneNumber: digits(body.phone)
+    BirthDate: digits(body.birthDate)
   });
-  // 데모 문서(MyBusinessRegistrations2·LoginCheck·UTERNAAT32)의 Auth 휴대폰 필드 이름은
-  // `UserCellphone` 이다. UserCellphoneNumber 로만 보내면 오류 없이 Status OK + 빈 목록이
-  // 와서 "홈택스 사업장 목록에 없음"이 됐다(2026-12-10 17:48 실테스트).
-  if (opts.phoneAlias) ident.UserCellphone = await session.encOne(digits(body.phone));
+  if (phoneMode === "alias" || phoneMode === "both") ident.UserCellphone = await session.encOne(digits(body.phone));
+  if (phoneMode === "number" || phoneMode === "both") ident.UserCellphoneNumber = await session.encOne(digits(body.phone));
   return {
     Auth: {
       ...ident,
@@ -1371,33 +1371,40 @@ async function runHometaxGroups(session, body, bizEnc, groups, prefetched = {}, 
  * 규격 오류가 나면 평면 방식으로 한 번 바꿔 보고 성공한 쪽을 기억한다.
  */
 async function sendHometaxAuthFamily(session, body, path, opts = {}) {
-  const wantsAlias = /mybusinessregistrations2|logincheck/i.test(path);
+  const wantsPhone = /mybusinessregistrations2|logincheck/i.test(path);
   // 2026-12-10.11: Status OK + **0행** 은 "인증은 됐지만 목록이 비었다"는 뜻이다. 예전에는 이걸
   // 성공으로 채택해 필드 별칭을 바꿔 볼 기회를 잃었다(사업자상태 미확인(목록없음)의 한 원인).
+  // 또 틸코 포인트 로그상 이 호출은 과금(200P)이 없었다 = 요청이 규격에서 거부됐을 가능성이 크다.
+  // 그래서 휴대폰 필드 세 가지 모양을 순서대로 확인한다(거부된 호출은 과금되지 않는다).
   const wantRows = Boolean(opts.wantRows);
   const okEnough = (r) => r?.Status === "OK" && (!wantRows || (findArray(r) || []).length > 0);
   let mode = authModeMemo.get(path) || "object";
-  const build = async (m, alias) =>
-    m === "object" ? authObjectPayload(session, body, {}, {}, { phoneAlias: alias }) : flatAuthPayload(session, body, {}, {});
 
-  // 1) Auth 객체 + UserCellphone(문서 표기) — 사업장 목록이 비어 돌아오던 원인
-  let res = await sendTilko(session, path, await build(mode, wantsAlias));
+  // 1) Auth 객체 + UserCellphone(문서 표기)만 — 가장 정본에 가까운 모양
+  let res = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "alias" }));
   if (okEnough(res)) return res;
-  const emptyOk = res?.Status === "OK"; // 인증은 통과했는데 목록만 빈 경우
+  let emptyOk = res?.Status === "OK";
 
-  // 2) 별칭 없이(UserCellphoneNumber) 한 번 더 — 규격이 엄격한 계정 대비
-  if (wantsAlias) {
-    const r2 = await sendTilko(session, path, await build(mode, false));
-    if (okEnough(r2)) return r2;
-    if (!emptyOk) res = r2;
+  // 2) Auth 객체 + UserCellphoneNumber만(uternaat32 에서 검증된 모양)
+  const r2 = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "number" }));
+  if (okEnough(r2)) return r2;
+  emptyOk = emptyOk || r2?.Status === "OK";
+  if (!emptyOk) res = r2;
+
+  // 3) 두 필드 다(계정에 따라 둘 다 있어야 인식되는 경우)
+  if (wantsPhone) {
+    const r3 = await sendTilko(session, path, await authObjectPayload(session, body, {}, {}, { phoneFields: "both" }));
+    if (okEnough(r3)) return r3;
+    emptyOk = emptyOk || r3?.Status === "OK";
+    if (!emptyOk) res = r3;
   }
 
-  // 3) Auth 객체가 거부되면 평면 방식
-  if (isParamError(res) && mode === "object") {
-    const r3 = await sendTilko(session, path, await build("flat", false));
-    if (okEnough(r3)) {
+  // 4) Auth 객체가 거부되면 평면 방식
+  if ((isParamError(res) || !emptyOk) && mode === "object") {
+    const r4 = await sendTilko(session, path, await flatAuthPayload(session, body, {}, {}));
+    if (okEnough(r4)) {
       authModeMemo.set(path, "flat");
-      return r3;
+      return r4;
     }
   }
   return res;
@@ -2291,7 +2298,7 @@ export default {
           auto_chain: true,
           biz_status: true,
           hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
-          hometax_cellphone_alias: true,    // 2026-12-10.10: Auth.UserCellphone(문서 표기) + UserCellphoneNumber 동시
+          hometax_cellphone_alias: "alias>number>both", // 2026-12-10.11: 사업장목록·logincheck 휴대폰 필드 3모양 순차 확인
           hometax_bizlist_empty_retry: true, // 2026-12-10.11: 사업장목록 OK+0행이면 필드 별칭 바꿔 1회 더
           hometax_dates_plain: true,        // StartDate/EndDate 평문 + 실패 시 암호문 대체 재시도
           hometax_date_range: "yearly-365", // 2026-12-10.11: 연도별(365일 이내·윤년 366일 차단)
