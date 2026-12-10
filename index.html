@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.5" />
+  <meta name="build" content="2026-12-10.6" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -2127,34 +2127,42 @@
   }
 
   function comwelChip(text, tone) {
-    const bg = tone === "done" ? "#dcfce7" : tone === "on" ? "#dbeafe" : "#f1f5f9";
-    const fg = tone === "done" ? "#15803d" : tone === "on" ? "#1d4ed8" : "#64748b";
+    const bg = tone === "done" ? "#dcfce7" : tone === "warn" ? "#fef3c7" : tone === "on" ? "#dbeafe" : "#f1f5f9";
+    const fg = tone === "done" ? "#15803d" : tone === "warn" ? "#b45309" : tone === "on" ? "#1d4ed8" : "#64748b";
     return '<span style="display:inline-block;padding:3px 8px;border-radius:999px;font-size:11.5px;font-weight:700;background:' + bg + ";color:" + fg + ';">' + text + "</span>";
   }
 
   function comwelBoxInner() {
     const st = comwelUi.state || "idle";
+    const isFallback = st === "fallback";
     const step1 = (st === "hometax") ? comwelChip("1/2 홈택스 인증 중", "on") : comwelChip("1/2 홈택스 완료", "done");
     let step2;
     if (st === "authing") step2 = comwelChip("2/2 인증 알림 보내는 중", "on");
     else if (st === "waiting") step2 = comwelChip("2/2 고용·산재토탈 승인 대기", "on");
+    else if (st === "fallback") step2 = comwelChip("2/2 인증 완료 · 담당자 확인", "warn");
     else if (st === "done") step2 = comwelChip("2/2 근로자 내역 완료", "done");
     else step2 = comwelChip("2/2 고용·산재토탈", "");
+    // fallback은 인증이 이미 끝난 상태라 "승인하시면 자동으로…" 안내를 붙이지 않는다(본문 note가 안내를 맡는다).
     const hint =
       st === "idle" ? "홈택스 인증이 끝나면 고용·산재토탈 간편인증을 자동으로 이어서 보냅니다."
       : st === "authing" ? "고용·산재토탈 간편인증 알림을 보내는 중입니다."
       : st === "waiting" ? "1/2 홈택스 완료 → 2/2 고용·산재토탈 인증 알림을 보냈어요. 스마트폰에서 승인하시면 자동으로 근로자 내역을 불러옵니다. (보통 5~10초)"
       : st === "done" ? "근로자 내역을 확인해 예상 환급 구간에 반영했습니다."
+      : st === "fallback" ? ""
       : "홈택스 인증 후 자동으로 이어집니다.";
+    // 승인 후 조회 실패(fallback)에서는 자동 재확인 중이 아니므로 "지금 바로 확인 · 자동 확인 중" 줄도 두지 않는다.
+    const secondaryBtn = isFallback
+      ? '<button type="button" class="mini-btn ghost ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelRetryBtn" style="margin-top:6px;width:auto;display:inline-block;padding:6px 12px;font-size:12px;font-weight:600;color:#64748b;" onclick="checkComwelData(true)">다시 조회해 보기</button>'
+      : '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>';
     return ''
       + '<h4>📤 고용·산재토탈서비스 근로자 내역 (2단계)</h4>'
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0 6px;">' + step1 + '<span style="font-size:11px;color:#94a3b8;">→</span>' + step2 + "</div>"
-      + '<p style="margin:2px 0 6px;">' + esc(hint) + "</p>"
+      + (hint ? '<p style="margin:2px 0 6px;">' + esc(hint) + "</p>" : "")
       + '<div id="comwelResult" style="font-size:12px;color:var(--muted);margin-bottom:6px;">' + (comwelUi.note || "") + "</div>"
       + '<div id="comwelWait" class="' + (comwelUi.showCheck ? "" : "hidden") + '" style="margin-top:2px;">'
       + '<button type="button" class="mini-btn ghost" id="comwelCheckBtn" style="width:auto;display:inline-block;margin-top:0;padding:4px 9px;font-size:11.5px;font-weight:600;color:#64748b;" onclick="checkComwelData(true)">지금 바로 확인</button>'
       + '<span style="font-size:11px;color:#94a3b8;margin-left:6px;">자동 확인 중 · 눌러도 자동 확인은 계속됩니다</span></div>'
-      + '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>';
+      + secondaryBtn;
   }
 
   function setComwel(patch) {
@@ -2362,17 +2370,16 @@
           if (canAutoResume) scheduleComwelPoll(COMWEL_POLL_INTERVAL);
           return;
         }
-        // 오류 원문(영문 메시지·틸코 코드)은 고객 화면에 내보내지 않고, 한글 사유만 그대로 보여준다.
+        // 승인은 끝났는데 공단 데이터 조회만 실패한 경우(예: 7701001). 여기서 "승인 대기" 화면을
+        // 그대로 두면 사용자가 아직 기다려야 하는 줄 알고 헤맨다. 인증 완료·담당자 확인 상태로 바꾼다.
         const failReason = comwelKoMessage(data.message, "");
         setComwel({
-          state: "waiting",
-          showCheck: true,
+          state: "fallback",
+          showCheck: false,
           showAuth: true,
           note:
-            (failReason
-              ? '<span>' + esc(failReason) + "</span>"
-              : "<span>근로자 내역을 자동으로 불러오지 못했습니다. 담당 세무사가 직접 확인합니다.</span>") +
-            comwelDetailLine(data.detail, failReason)
+            "<span>스마트폰 인증은 완료됐습니다. 현재 근로복지공단 조회가 지연되어 정밀 검토 신청 시 담당 세무사가 직접 확인해 드립니다.</span>" +
+            (comwelDetailLine(data.detail, "") || comwelDetailLine(failReason, ""))
         });
         return;
       }
@@ -2415,11 +2422,18 @@
         setComwel({});
       }
     } catch (e) {
+      // 근로자 내역까지 이미 확인된 뒤(예상 환급 재계산 단계)의 오류라면 완료 상태를 되돌리지 않는다.
+      if (comwelUi.state === "done") {
+        setComwel({});
+        return;
+      }
       setComwel({
-        state: "waiting",
-        showCheck: true,
+        state: "fallback",
+        showCheck: false,
         showAuth: true,
-        note: '<span>' + esc(comwelKoMessage(e && e.message, "근로자 내역을 불러오는 중 문제가 있었습니다. 담당 세무사가 직접 확인합니다.")) + "</span>"
+        note:
+          "<span>스마트폰 인증은 완료됐습니다. 현재 근로복지공단 조회가 지연되어 정밀 검토 신청 시 담당 세무사가 직접 확인해 드립니다.</span>" +
+          comwelDetailLine(comwelKoMessage(e && e.message, ""), "")
       });
     }
   }
