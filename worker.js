@@ -24,8 +24,9 @@
  *          Missing it => "값은 null일 수 없습니다. 매개 변수 이름: s"; plain text =>
  *          "Base-64 문자 배열 또는 문자열의 길이가 잘못되었습니다."
  *  - UTERNAAT32 needs `Year` (귀속연도), and is STRICT (an unknown parameter => 8801026).
- *  - UTEETBDA01/MaeChul·MaeIb take `Year` (optional; StartDate/EndDate => 8801026).
- *  - UTECRCB013/005 (현금영수증) take NO date params (StartDate/EndDate => 8801026).
+ *  - UTEETBDA01/MaeChul·MaeIb 는 `Year` 를 받지 않는다 — StartDate/EndDate(평문, yyyyMMdd)를 받는다.
+ *    (2026-12-10.9 데모 문서 실측으로 정정. Year 를 보내면 8801026.) 기간을 1년 안으로 나눠 보낸다.
+ *  - UTECRCB013/005 (현금영수증) 도 StartDate/EndDate(평문)를 받는다(문서 기본값 90일).
  *  - UTERNAAZ110/{JongHabSoDeugSe,BuGaGaChiSe}/NapBu and UTERNAAZ111/WonCheonSe/NapBu
  *          accept Year/Quarter/dates or none at all — BusinessNumber is the only required one.
  *          (UTERNAAZ110/WonCheonSe/NapBu does not exist: 404.)
@@ -96,6 +97,20 @@
  *      (빈 응답 2년 연속이면 중단 — 포인트 보호). 근로자 수는 5년치를 합쳐 중복 제거하고
  *      대표자 본인(간편인증 성명과 동일)은 제외한다.
  *
+ *  ✅ 2026-12-10.10 실측 확정 (실테스트 FR-261210-2234, 사업자 116-54-00588, 17:48)
+ *    .9 배포 후 16건이 **모두 0P**(과금 전 거부)로 실패한 원인:
+ *    1) 5년치를 한 번에 StartDate/EndDate 로 보냈다. 데모 문서(UTERNAAZ110 JongHabSoDeugSe NapBu)에
+ *       "사업자번호가 있으면 검색기간은 365일"이라 적혀 있다 — 1,805일 요청은 규격에서 거부된다.
+ *       → 납부서·부가세 신고서·현금영수증·전자세금계산서를 **연도별(1년 이내)**로 나눠 부른다.
+ *         한 해가 거부되면 **반으로 한 번만** 쪼개 보고, 그래도 안 되면 날짜 없이 1회(기본 조회창
+ *         30~90일)로 폴백한다. 16건 전부 0건이 되는 일은 다시 없게 한다.
+ *    2) 올해 범위의 EndDate 가 `20261231`(미래 날짜)이었다 → 종료일은 오늘로 자른다.
+ *    3) 사업장 목록(Auth 객체)의 휴대폰 필드 이름은 `UserCellphone` 이다. `UserCellphoneNumber`
+ *       로만 보내면 **오류 없이 Status OK + 빈 목록**이 와서 "사업장 없음"이 됐다.
+ *       → 둘 다 보내고, 실패하면 별칭 없이 → 평면 순으로 재시도한다.
+ *    + 한 번의 조회에서 틸코 호출은 최대 48회로 제한(Cloudflare subrequest 50 보호).
+ *      같은 오류가 두 번 연속이면 그 항목의 남은 연도는 건너뛰고 폴백으로 넘어간다.
+ *
  *  ⚠ 2026-12-10 폴링 판정 보강
  *    - 간편인증 앱에서 승인하기 전에는 LoginCheck 가 `토큰 검증 실패`(OACX_TOKEN_ERROR)를 돌려준다.
  *      이걸 곧바로 `expired`로 분류하면 첫 폴링(12초)에서 "인증이 안 됐다"로 멈춘다.
@@ -121,8 +136,10 @@
  */
 
 const TILKO_BASE = "https://api.tilko.net";
+/** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
+const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.9-biz";
+const WORKER_VERSION = "2026-12-10.10-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -320,10 +337,18 @@ async function createTilkoSession(apiKey) {
     }
     return out;
   };
-  return { apiKey, encKey, encOne, encAll };
+  return { apiKey, encKey, encOne, encAll, calls: 0 };
 }
 
 async function sendTilko(session, path, payload) {
+  // 한 번의 조회에서 틸코를 너무 많이 부르면 Cloudflare 동시·총 호출 한도에 걸린다.
+  // (무료 플랜 subrequest 50) → 예산을 넘으면 그 조회는 건너뛰고 사유를 남긴다.
+  if (session && typeof session.calls === "number") {
+    if (session.calls >= MAX_TILKO_CALLS) {
+      return { Status: "SKIPPED", Message: "한 번에 부를 수 있는 조회 수(한도)에 도달해 이 항목은 생략했습니다.", _path: path, _budget: true };
+    }
+    session.calls += 1;
+  }
   const res = await fetch(`${TILKO_BASE}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "API-KEY": session.apiKey, "ENC-KEY": session.encKey },
@@ -426,14 +451,19 @@ async function flatAuthPayload(session, body, extraPlain, extraEnc) {
  * UserName·BirthDate·UserCellphoneNumber 뿐이다(토큰·CxId·TxId·ReqTxId·PrivateAuthType 평문).
  * 2026-12-10.9: 평면으로 보내면 오류 없이 빈 결과가 와서 사업장 목록이 0건으로 보였다.
  */
-async function authObjectPayload(session, body, extraPlain, extraEnc) {
+async function authObjectPayload(session, body, extraPlain, extraEnc, opts = {}) {
+  const ident = await session.encAll({
+    UserName: body.userName,
+    BirthDate: digits(body.birthDate),
+    UserCellphoneNumber: digits(body.phone)
+  });
+  // 데모 문서(MyBusinessRegistrations2·LoginCheck·UTERNAAT32)의 Auth 휴대폰 필드 이름은
+  // `UserCellphone` 이다. UserCellphoneNumber 로만 보내면 오류 없이 Status OK + 빈 목록이
+  // 와서 "홈택스 사업장 목록에 없음"이 됐다(2026-12-10 17:48 실테스트).
+  if (opts.phoneAlias) ident.UserCellphone = await session.encOne(digits(body.phone));
   return {
     Auth: {
-      ...(await session.encAll({
-        UserName: body.userName,
-        BirthDate: digits(body.birthDate),
-        UserCellphoneNumber: digits(body.phone)
-      })),
+      ...ident,
       ...plainFields({
         CxId: body.cxId,
         PrivateAuthType: String(body.authType ?? "0"),
@@ -742,13 +772,29 @@ const pad2 = (n) => String(n).padStart(2, "0");
 function ymd(date) {
   return `${date.getFullYear()}${pad2(date.getMonth() + 1)}${pad2(date.getDate())}`;
 }
-/** 한 해 전체 범위(yyyyMMdd) */
-function yearSpan(year) {
-  return { StartDate: `${year}0101`, EndDate: `${year}1231` };
+/**
+ * 한 해 범위(yyyyMMdd). 종료일은 **오늘을 넘지 않는다**.
+ * 2026-12-10.9 는 2026년에 `20261231`(미래 날짜)을 보내 홈택스가 요청을 거부했다(과금 0P).
+ */
+function yearSpan(year, today = ymd(new Date())) {
+  const start = `${year}0101`;
+  const end = `${year}1231`;
+  return { StartDate: start, EndDate: end < today ? end : today };
 }
-/** 여러 해를 한 번에(가장 오래된 해 1월 1일 ~ 오늘) */
-function multiYearSpan(fromYear) {
-  return { StartDate: `${fromYear}0101`, EndDate: ymd(new Date()) };
+/** 두 날짜(yyyyMMdd) 사이 일수 */
+function spanDays(a, b) {
+  const p = (v) => Date.UTC(Number(v.slice(0, 4)), Number(v.slice(4, 6)) - 1, Number(v.slice(6, 8)));
+  return Math.round((p(b) - p(a)) / 86400000);
+}
+/** 기간을 절반으로 나눈다(각 조각은 최소 하루) */
+function splitSpan(span) {
+  const p = (v) => Date.UTC(Number(v.slice(0, 4)), Number(v.slice(4, 6)) - 1, Number(v.slice(6, 8)));
+  const mid = (p(span.StartDate) + p(span.EndDate)) / 2;
+  const fmt = (t) => ymd(new Date(t));
+  return [
+    { StartDate: span.StartDate, EndDate: fmt(mid) },
+    { StartDate: fmt(mid + 86400000), EndDate: span.EndDate }
+  ];
 }
 
 function lowerMap(row) {
@@ -862,32 +908,35 @@ const CASH_AMT_KEYS = ["TotaTrsAmt", "SumAmount", "SplCft"];
 const NAPBU_AMT_KEYS = ["OgntxSbtrPmtTxamt", "OgntxSbtrScpmTxamt", "NapBuAmt", "NapBuGeumAk", "TaxAmt", "TotalAmount"];
 const VAT_BASE_KEYS = ["StasAmt"]; // 부가세 신고서의 공급가액(=과세표준)
 
-/** 홈택스 수집 잡 목록 (우선순위 순서) */
-function buildHometaxJobs(nowYear, years) {
+/**
+ * 홈택스 수집 계획 — 수집 항목 하나가 여러 '기간 창(span)'을 가진다.
+ *  2026-12-10.10 실테스트(FR-261210-2234) 원인: 5년치를 **한 번에** StartDate/EndDate 로 보내자
+ *  틸코가 과금 전 단계에서 요청을 거부했다(16건 전부 0P). 데모 문서(UTERNAAZ110 JongHabSoDeugSe
+ *  NapBu)에도 "사업자번호가 있으면 검색기간은 365일"이라 적혀 있다.
+ *  → 납부서·부가세 신고서·현금영수증·전자세금계산서를 **연도별(1년 이내)**로 나눠 부른다.
+ *    연도별로 나누면 연도 귀속도 행 날짜 필드에 기대지 않고 정확해진다.
+ */
+function buildHometaxPlan(nowYear, years) {
   const base = "/api/v1.0/hometaxsimpleauth";
-  const oldest = years[years.length - 1] || nowYear - 4;
-  const span = multiYearSpan(oldest);
-  const jobs = [
+  const today = ymd(new Date());
+  const spans = years.map((y) => ({ year: y, span: yearSpan(y, today) }));
+  return [
     // 신고도움: Auth 객체 규격. Year 는 최상위 평문(1년치).
     { key: "help", label: "종합소득세 신고도움", path: `${base}/uternaat32`, auth: "object", noBiz: true, plain: { Year: String(nowYear - 1) } },
-    // 납부서 3종: BusinessNumber(암호문) + StartDate/EndDate(평문). 날짜 없으면 30일만 본다.
-    { key: "napbuIncome", label: "종합소득세 납부서", path: `${base}/uternaaz110/jonghabsodeugse/napbu`, dates: span },
-    { key: "napbuVat", label: "부가가치세 납부서", path: `${base}/uternaaz110/bugagachise/napbu`, dates: span },
-    { key: "napbuWht", label: "원천세 납부서", path: `${base}/uternaaz111/woncheonse/napbu`, dates: span },
+    // 납부서 3종: BusinessNumber(암호문) + StartDate/EndDate(평문).
+    { key: "napbuIncome", label: "종합소득세 납부서", path: `${base}/uternaaz110/jonghabsodeugse/napbu`, spans },
+    { key: "napbuVat", label: "부가가치세 납부서", path: `${base}/uternaaz110/bugagachise/napbu`, spans },
+    { key: "napbuWht", label: "원천세 납부서", path: `${base}/uternaaz111/woncheonse/napbu`, spans },
     // 부가세 신고서: 배달·카드 매출 위주의 음식점에서 5년 매출을 볼 수 있는 유일한 창구(공급가액)
-    { key: "vatReturn", label: "부가가치세 신고서", path: `${base}/uternaaz110/bugagachise/singo`, dates: span }
-  ];
-  for (const y of years) {
-    const r = yearSpan(y);
+    { key: "vatReturn", label: "부가가치세 신고서", path: `${base}/uternaaz110/bugagachise/singo`, spans },
     // 전자세금계산서: Year 를 받지 않고 StartDate/EndDate 만 받는다(사업자번호도 없다).
-    jobs.push({ key: "sales", year: y, label: `전자세금계산서 매출 ${y}`, path: `${base}/uteetbda01/maechul`, dates: r, noBiz: true });
-    jobs.push({ key: "purchase", year: y, label: `전자세금계산서 매입 ${y}`, path: `${base}/uteetbda01/maeib`, dates: r, noBiz: true });
-  }
-  // 현금영수증: 5년치를 한 번에 받아 날짜(trsDt)로 연도를 나눈다(호출 1회 = 50P/100P).
-  jobs.push({ key: "cashSales", label: "현금영수증 매출(5년)", path: `${base}/utecrcb013`, dates: span });
-  jobs.push({ key: "cashPurchase", label: "현금영수증 매입(5년)", path: `${base}/utecrcb005`, dates: span });
-  jobs.push({ key: "payroll", label: "지급명세서 제출내역", path: `${base}/atesfzaa001r04/myeongseseo/list`, optional: true });
-  return jobs;
+    { key: "sales", label: "전자세금계산서 매출", path: `${base}/uteetbda01/maechul`, noBiz: true, spans },
+    { key: "purchase", label: "전자세금계산서 매입", path: `${base}/uteetbda01/maeib`, noBiz: true, spans },
+    // 현금영수증(매출·매입)
+    { key: "cashSales", label: "현금영수증 매출", path: `${base}/utecrcb013`, spans },
+    { key: "cashPurchase", label: "현금영수증 매입", path: `${base}/utecrcb005`, spans },
+    { key: "payroll", label: "지급명세서 제출내역", path: `${base}/atesfzaa001r04/myeongseseo/list`, optional: true }
+  ];
 }
 
 /** 파라미터(규격) 오류인지 — 날짜 인코딩·인증 감싸기 방식을 바꿔 볼 근거 */
@@ -899,17 +948,44 @@ function isParamError(res) {
   return PARAM_ERROR_RE.test(msg) || code === 8801026 || code === 7701002;
 }
 
+/** 인증(세션) 오류인지 — 이 경우 더 쪼개거나 재시도해도 소용없다 */
+const AUTH_FAIL_RE = /토큰 검증 실패|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패|세션이 만료|인증을 완료/;
+function isAuthFail(res) {
+  if (!res || res.Status === "OK") return false;
+  return AUTH_FAIL_RE.test(String(res.TargetMessage || res.Message || ""));
+}
+/** "자료 없음"을 예외 문구로 돌려주는 경우(전자세금계산서 미발급 연도 등) — 오류와 구분한다 */
+function isEmptyLike(res) {
+  if (!res || res.Status === "OK") return false;
+  return /개체 참조가 개체의 인스턴스로 설정되지 않았습니다/.test(String(res.TargetMessage || res.Message || ""));
+}
+const rowsOf = (res) => findArray(res) || [];
+/** 여러 기간에서 받은 행을 합친다 — 같은 행이 두 번 오면(기간이 무시된 응답 등) 한 번만 남긴다 */
+function dedupeRows(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const r of rows) {
+    const k = JSON.stringify(r);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(r);
+  }
+  return out;
+}
+function firstKeysOf(rows) {
+  const first = Array.isArray(rows) ? rows[0] : null;
+  return first && typeof first === "object" ? Object.keys(first).slice(0, 12) : null;
+}
+
 /** 성공한 파라미터 방식(날짜 평문/암호문, 인증 객체/평면)을 기억해 다음 호출부터 재사용 */
 const dateModeMemo = new Map();
 const authModeMemo = new Map();
 
-/** 잡 하나의 요청 본문 */
-async function buildJobPayload(session, body, bizEnc, job, mode) {
+/** 잡 하나의 요청 본문 (span 이 있으면 StartDate/EndDate 를 붙인다) */
+async function buildJobPayload(session, body, bizEnc, job, mode, span) {
   const extraPlain = { ...(job.plain || {}) };
   const extraEnc = {};
-  if (job.dates) {
-    Object.assign(mode.dateMode === "enc" ? extraEnc : extraPlain, job.dates);
-  }
+  if (span) Object.assign(mode.dateMode === "enc" ? extraEnc : extraPlain, span);
   if (job.noBiz) {
     if (job.auth === "object" && mode.authMode === "object") return authObjectPayload(session, body, extraPlain, extraEnc);
     return flatAuthPayload(session, body, extraPlain, extraEnc);
@@ -920,103 +996,213 @@ async function buildJobPayload(session, body, bizEnc, job, mode) {
   return flatAuthPayload(session, body, extraPlain, { ...(bizEnc || {}), ...extraEnc });
 }
 
-/** 잡 하나 실행 (규격 대체 방식 1회 + 일시 오류 1회 재시도). */
+/** 잡 하나 실행 (기간 없음: 신고도움·지급명세서). 규격 대체 1회 + 일시 오류 1회 재시도. */
 async function runSingleJob(session, body, bizEnc, job) {
-  let dateMode = job.dates ? (dateModeMemo.get(job.path) || "plain") : "plain";
   let authMode = job.auth === "object" ? (authModeMemo.get(job.path) || "object") : "flat";
   let attempts = 0;
 
   const trySend = async (mode) => {
     attempts += 1;
     try {
-      const payload = await buildJobPayload(session, body, bizEnc, job, mode);
-      return await sendTilko(session, job.path, payload);
+      return await sendTilko(session, job.path, await buildJobPayload(session, body, bizEnc, job, { dateMode: "plain", authMode: mode.authMode }, null));
     } catch (e) {
       return { Status: "ERROR", Message: `네트워크 오류: ${e.message}` };
     }
   };
 
-  let res = await trySend({ dateMode, authMode });
-
-  // 규격 오류면 방식을 한 번만 바꿔 본다(성공한 방식은 기억한다).
-  if (isParamError(res)) {
-    if (job.dates) {
-      const alt = dateMode === "plain" ? "enc" : "plain";
-      const r2 = await trySend({ dateMode: alt, authMode });
-      if (r2.Status === "OK") {
-        dateModeMemo.set(job.path, alt);
-        dateMode = alt;
-        res = r2;
-      }
-    } else if (job.auth === "object") {
-      const alt = authMode === "object" ? "flat" : "object";
-      const r2 = await trySend({ dateMode, authMode: alt });
-      if (r2.Status === "OK") {
-        authModeMemo.set(job.path, alt);
-        authMode = alt;
-        res = r2;
-      }
+  let res = await trySend({ authMode });
+  // 규격 오류면 인증 감싸기 방식을 한 번만 바꿔 본다(성공한 방식은 기억한다).
+  if (isParamError(res) && job.auth === "object") {
+    const alt = authMode === "object" ? "flat" : "object";
+    const r2 = await trySend({ authMode: alt });
+    if (r2.Status === "OK") {
+      authModeMemo.set(job.path, alt);
+      authMode = alt;
+      res = r2;
     }
   }
-
   for (let i = 0; i < 1 && res.Status !== "OK" && isRetryable(res); i++) {
     await sleep(500 + Math.floor(Math.random() * 400));
-    res = await trySend({ dateMode, authMode });
+    res = await trySend({ authMode });
   }
+  return { job, res, attempts, sampleKeys: firstKeysOf(rowsOf(res)), emptyLike: isEmptyLike(res) };
+}
 
-  let sampleKeys = null;
-  if (res?.Status === "OK") {
-    const rows = findArray(res);
-    if (rows && rows.length && rows[0] && typeof rows[0] === "object") sampleKeys = Object.keys(rows[0]).slice(0, 12);
+/** 기간 한 조각 조회 — 기간 초과·규격 오류면 반으로 쪼개 다시 시도한다.
+ *  거부된 호출은 과금되지 않으므로(12-10 실측: 16건 0P) 쪼개는 데 드는 비용은 없다. */
+const MIN_SPAN_DAYS = 92; // 이보다 짧으면 더 쪼개지 않는다(약 1분기)
+// 한 해가 거부됐을 때 **반으로 한 번만** 쪼갠다. 더 잘게 쪼개면 성공 호출마다 포인트가
+// 나가고 Cloudflare 호출 한도에 걸리므로, 그 아래로는 날짜 없는 기본 조회로 넘긴다.
+const MAX_SPLIT_DEPTH = 1;
+async function fetchSpan(session, body, bizEnc, job, span, dateMode, depth = 0, allowSplit = true) {
+  let res;
+  try {
+    res = await sendTilko(session, job.path, await buildJobPayload(session, body, bizEnc, job, { dateMode, authMode: "flat" }, span));
+  } catch (e) {
+    res = { Status: "ERROR", Message: `네트워크 오류: ${e.message}` };
   }
-  // 사이트가 "자료 없음"을 예외로 돌려 주는 경우(전자세금계산서 미발급 연도 등)를
-  // 오류와 구분해 표시한다.
-  const emptyLike = res?.Status !== "OK" && /개체 참조가 개체의 인스턴스로 설정되지 않았습니다/.test(String(res?.TargetMessage || res?.Message || ""));
-  return { job, res, attempts, sampleKeys, emptyLike };
+  if (res?.Status === "OK") return { ok: true, res, calls: 1, split: false };
+  if (isAuthFail(res)) return { ok: false, res, calls: 1, authFail: true, split: false };
+  if (allowSplit && depth < MAX_SPLIT_DEPTH && spanDays(span.StartDate, span.EndDate) > MIN_SPAN_DAYS) {
+    const [a, b] = splitSpan(span);
+    const ra = await fetchSpan(session, body, bizEnc, job, a, dateMode, depth + 1);
+    const rb = await fetchSpan(session, body, bizEnc, job, b, dateMode, depth + 1);
+    if (ra.ok || rb.ok) {
+      return {
+        ok: true,
+        res: { Status: "OK", Result: [...rowsOf(ra.res), ...rowsOf(rb.res)] },
+        calls: ra.calls + rb.calls,
+        split: true,
+        partial: Boolean(ra.ok !== rb.ok) // 반쪽만 받아졌다 = 그 해 자료의 일부만 반영
+      };
+    }
+    return { ok: false, res: ra.res || rb.res, calls: ra.calls + rb.calls, split: true, authFail: Boolean(ra.authFail && rb.authFail) };
+  }
+  return { ok: false, res, calls: 1, split: false };
 }
 
 /**
- * 17개 호출을 한꺼번에 Promise.all 로 보내면 Cloudflare 동시 연결(6개)에 걸려
- * 대부분이 틸코에 닿지도 못하고 죽는다. 작은 배치(기본 3개)로 나눠 순차 실행하고,
- * 인증 오류가 반복되면 남은 호출을 건너뛴다(실패 호출도 과금되는 경로가 있음).
+ * 수집 항목 하나(여러 기간)를 실행한다.
+ *  · 기간별로 조회하고 결과 행을 합친다(중복 제거).
+ *  · 모든 기간이 거부되면 날짜 없이 1회 더 시도한다 — 12-10 16:30 실테스트에서 100% 동작한 방식.
+ *    (기본 조회창: 납부서 30일 · 전자세금계산서/현금영수증 90일. 0건보다는 낫다.)
  */
-async function runHometaxJobs(session, body, bizEnc, jobs, prefetched = {}, concurrency = 3) {
-  const results = new Array(jobs.length);
+async function runHometaxGroup(session, body, bizEnc, group) {
+  if (!group.spans) {
+    const r = await runSingleJob(session, body, bizEnc, group);
+    return {
+      group, res: r.res, raw: r.res, ok: r.res?.Status === "OK", rows: rowsOf(r.res).length,
+      sampleKeys: r.sampleKeys, emptyLike: r.emptyLike, attempts: r.attempts, windows: []
+    };
+  }
+
+  let dateMode = dateModeMemo.get(group.path) || "plain";
+  let resolved = dateModeMemo.has(group.path);
+  // 같은 오류가 두 번 연속 나오면 "이 항목은 기간 지정 자체가 안 된다"로 보고 남은 연도는 건너뛴다
+  // (연도마다 똑같이 실패하면 포인트·호출만 낭비된다). 곧바로 날짜 없는 기본 조회로 넘어간다.
+  let failSig = null;
+  let sameFailStreak = 0;
+  const windows = [];
+  const rows = [];
+  let firstOkRes = null;
+  let lastFail = null;
+  let authFail = false;
+  let calls = 0;
+  let partial = false;
+
+  for (let wi = 0; wi < group.spans.length; wi++) {
+    const { year, span } = group.spans[wi];
+    // 반분할 시도는 그 항목의 첫 기간에서만 한다(전 기간이 똑같이 거부되면 쪼개도 소용없다).
+    let out = await fetchSpan(session, body, bizEnc, group, span, dateMode, 0, wi === 0);
+    calls += out.calls;
+    // 날짜 인코딩은 첫 창에서 한 번만 판별한다(평문이 정본 — 데모 문서 체크박스 기준).
+    if (!resolved && out.res && out.res.Status !== "OK" && isParamError(out.res)) {
+      const alt = dateMode === "plain" ? "enc" : "plain";
+      const out2 = await fetchSpan(session, body, bizEnc, group, span, alt);
+      calls += out2.calls;
+      if (out2.ok) {
+        dateMode = alt;
+        dateModeMemo.set(group.path, alt);
+        out = out2;
+      }
+    }
+    if (out.ok) resolved = true;
+    if (out.partial) partial = true;
+    windows.push({
+      year,
+      ok: Boolean(out.ok),
+      calls: out.calls,
+      split: Boolean(out.split),
+      partial: Boolean(out.partial),
+      status: out.res?.Status || null,
+      errorCode: out.res?.ErrorCode ?? null,
+      message: cleanMessage(out.res?.TargetMessage || out.res?.Message) || null,
+      rows: rowsOf(out.res).length
+    });
+    if (out.ok) {
+      firstOkRes = firstOkRes || out.res;
+      rows.push(...rowsOf(out.res));
+    } else {
+      lastFail = lastFail || out.res;
+      if (out.authFail) {
+        authFail = true;
+        break;
+      }
+      const sig = `${out.res?.ErrorCode || ""}|${cleanMessage(out.res?.TargetMessage || out.res?.Message) || ""}`;
+      if (sig === failSig) sameFailStreak += 1;
+      else {
+        failSig = sig;
+        sameFailStreak = 1;
+      }
+      if (sameFailStreak >= 2) break;
+    }
+  }
+
+  const merged = dedupeRows(rows);
+  if (firstOkRes) {
+    return { group, res: { Status: "OK", Result: merged }, raw: firstOkRes, ok: true, rows: merged.length, sampleKeys: firstKeysOf(merged), windows, calls, partial };
+  }
+
+  // 모든 기간이 거부됐다 → 날짜를 빼고 1회(예전에 확실히 동작하던 방식).
+  let noDate = null;
+  if (!authFail) {
+    calls += 1;
+    try {
+      noDate = await sendTilko(session, group.path, await buildJobPayload(session, body, bizEnc, group, { dateMode, authMode: "flat" }, null));
+    } catch (e) {
+      noDate = { Status: "ERROR", Message: `네트워크 오류: ${e.message}` };
+    }
+    if (noDate?.Status === "OK") {
+      const r = rowsOf(noDate);
+      return { group, res: noDate, raw: noDate, ok: true, rows: r.length, sampleKeys: firstKeysOf(r), windows, calls, dateFallback: true };
+    }
+  }
+  const failRes = lastFail || noDate;
+  return { group, res: failRes, raw: failRes, ok: false, rows: 0, windows, calls, authFail, emptyLike: isEmptyLike(failRes) };
+}
+
+/**
+ * 수집 항목들을 동시 3개씩 실행한다. Cloudflare Workers 는 동시 연결 6개까지만 열 수 있어
+ * 한꺼번에 쏘면 대부분 틸코에 닿기 전에 죽는다(12-07 실측). 인증 오류가 반복되면 남은 항목은
+ * 건너뛴다(포인트 보호). 기간·규격 오류는 인증 오류로 세지 않는다.
+ */
+async function runHometaxGroups(session, body, bizEnc, groups, prefetched = {}, concurrency = 4) {
+  const results = new Array(groups.length);
   let cursor = 0;
   let authErrors = 0;
   let aborted = false;
 
-  const runOne = async (job) => {
-    const r = await runSingleJob(session, body, bizEnc, job);
-    const msg = String(r.res?.Message || r.res?.TargetMessage || "");
-    if (r.res?.Status !== "OK" && /토큰 검증 실패|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패|세션이 만료/.test(msg)) {
-      authErrors += 1;
-      if (authErrors >= 3) aborted = true;
-    } else if (r.res?.Status === "OK") {
-      authErrors = 0;
-    }
-    return r;
-  };
-
-  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, jobs.length)) }, async () => {
+  const workers = Array.from({ length: Math.max(1, Math.min(concurrency, groups.length)) }, async () => {
     for (;;) {
       const idx = cursor++;
-      if (idx >= jobs.length) return;
-      const job = jobs[idx];
-      if (prefetched[job.key]) {
-        results[idx] = prefetched[job.key];
+      if (idx >= groups.length) return;
+      const group = groups[idx];
+      const pre = prefetched[group.key];
+      if (pre) {
+        const res = pre.res || pre;
+        const r = rowsOf(res);
+        results[idx] = { group, res, raw: res, ok: res?.Status === "OK", rows: r.length, sampleKeys: firstKeysOf(r), windows: [], emptyLike: isEmptyLike(res), prefetched: true };
         continue;
       }
       if (aborted) {
         results[idx] = {
-          job,
+          group,
           res: { Status: "SKIPPED", Message: "간편인증 오류가 반복되어 나머지 조회를 생략했습니다(포인트 보호)." },
-          attempts: 0,
+          ok: false,
+          rows: 0,
+          windows: [],
           skipped: true
         };
         continue;
       }
-      results[idx] = await runOne(job);
+      const r = await runHometaxGroup(session, body, bizEnc, group);
+      results[idx] = r;
+      if (r.authFail) {
+        authErrors += 1;
+        if (authErrors >= 2) aborted = true;
+      } else if (r.ok) {
+        authErrors = 0;
+      }
     }
   });
   await Promise.all(workers);
@@ -1028,17 +1214,28 @@ async function runHometaxJobs(session, body, bizEnc, jobs, prefetched = {}, conc
  * 규격 오류가 나면 평면 방식으로 한 번 바꿔 보고 성공한 쪽을 기억한다.
  */
 async function sendHometaxAuthFamily(session, body, path) {
+  const wantsAlias = /mybusinessregistrations2|logincheck/i.test(path);
   let mode = authModeMemo.get(path) || "object";
-  const build = async (m) =>
-    m === "object" ? authObjectPayload(session, body, {}, {}) : flatAuthPayload(session, body, {}, {});
+  const build = async (m, alias) =>
+    m === "object" ? authObjectPayload(session, body, {}, {}, { phoneAlias: alias }) : flatAuthPayload(session, body, {}, {});
 
-  let res = await sendTilko(session, path, await build(mode));
-  if (isParamError(res)) {
-    const alt = mode === "object" ? "flat" : "object";
-    const r2 = await sendTilko(session, path, await build(alt));
-    if (r2.Status === "OK") {
-      authModeMemo.set(path, alt);
-      return r2;
+  // 1) Auth 객체 + UserCellphone(문서 표기) — 사업장 목록이 비어 돌아오던 원인
+  let res = await sendTilko(session, path, await build(mode, wantsAlias));
+  if (res?.Status === "OK") return res;
+
+  // 2) 별칭 없이(UserCellphoneNumber) 한 번 더 — 규격이 엄격한 계정 대비
+  if (wantsAlias) {
+    const r2 = await sendTilko(session, path, await build(mode, false));
+    if (r2?.Status === "OK") return r2;
+    res = r2;
+  }
+
+  // 3) Auth 객체가 거부되면 평면 방식
+  if (isParamError(res) && mode === "object") {
+    const r3 = await sendTilko(session, path, await build("flat", false));
+    if (r3?.Status === "OK") {
+      authModeMemo.set(path, "flat");
+      return r3;
     }
   }
   return res;
@@ -1100,6 +1297,20 @@ function buildHometaxNotes(diagnostics, { nowYear }) {
     notes.push("부가가치세 신고서를 가져오지 못해 매출은 전자세금계산서·현금영수증 거래자료 합계로만 계산했습니다.");
   }
 
+  // 일부 기간만 받은 항목 / 기간 없이 받은 항목 — 숫자가 작게 보이는 이유를 밝힌다.
+  const partial = diagnostics.filter((d) => d.ok && d.partial && !d.dateFallback);
+  if (partial.length) {
+    notes.push(`${partial.length}개 항목은 일부 연도 조회가 거부되어 받은 연도만 반영했습니다(연도별 상세 참고).`);
+  }
+  const fallback = diagnostics.filter((d) => d.dateFallback);
+  if (fallback.length) {
+    notes.push(`${fallback.length}개 항목은 연도 지정 조회가 거부되어 기본 조회기간(최근 30~90일) 자료만 반영했습니다.`);
+  }
+  const overBudget = diagnostics.filter((d) => d.skipped && /한도/.test(String(d.message || "")));
+  if (overBudget.length) {
+    notes.push(`${overBudget.length}개 항목은 한 번에 부를 수 있는 조회 수(한도)에 걸려 생략했습니다. 다시 조회하면 대부분 채워집니다.`);
+  }
+
   if (hard.length) {
     const authFail = hard.filter((d) => /토큰 검증 실패|인증이 완료되지|인증을 진행할 수 없습니다|로그인 요청이 실패|세션이 만료/.test(String(d.message || "")));
     if (authFail.length === hard.length && authFail.length > 0) {
@@ -1153,17 +1364,16 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   }
 
   const bizEnc = { BusinessNumber: bizNo };
-  const jobs = buildHometaxJobs(nowYear, years);
+  const groups = buildHometaxPlan(nowYear, years);
   const prefetched = opts.prefetched || {};
 
-  const results = await runHometaxJobs(session, body, bizEnc, jobs, prefetched);
+  const results = await runHometaxGroups(session, body, bizEnc, groups, prefetched);
 
   const byKey = {};
-  for (const r of results) {
-    if (r.job.year) byKey[r.job.key + ":" + r.job.year] = r;
-    else byKey[r.job.key] = r;
-  }
-  const resOf = (k) => byKey[k]?.res;
+  for (const r of results) byKey[r.group.key] = r;
+  const resOf = (k) => byKey[k]?.res || null;
+  /** 기간별 응답을 합치기 전의 첫 성공 응답(첨부 PDF 목록이 여기에 있다) */
+  const rawOf = (k) => byKey[k]?.raw || null;
 
   // 현금영수증·부가세 신고서는 5년치를 한 번에 받아 날짜 필드로 연도를 나눈다.
   const cashSalesRows = findArray(resOf("cashSales")) || [];
@@ -1182,10 +1392,8 @@ async function collectHometax(session, body, bizNo, opts = {}) {
 
   const yearRows = years.map((y) => {
     const row = emptyYear(y);
-    const s = byKey["sales:" + y];
-    const p = byKey["purchase:" + y];
-    const sRows = filterByYear(findArray(s?.res) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
-    const pRows = filterByYear(findArray(p?.res) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const sRows = filterByYear(findArray(resOf("sales")) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
+    const pRows = filterByYear(findArray(resOf("purchase")) || [], ["wrtDt", "tmsnDt", "trsTermDt", "lsatSplDt"], y);
     const sSum = sumByKey(sRows, ETAX_AMT_KEYS);
     const pSum = sumByKey(pRows, ETAX_AMT_KEYS);
     row.salesCount = sRows.length;
@@ -1197,8 +1405,8 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     row.cashSales = cashSalesByYear.byYear.get(y) || 0;
     row.cashPurchase = cashPurchaseByYear.byYear.get(y) || 0;
     row.vatBase = vatByYear.byYear.get(y) || 0; // 부가세 신고 공급가액
-    row.salesStatus = s?.res?.Status || null;
-    row.purchaseStatus = p?.res?.Status || null;
+    row.salesStatus = resOf("sales")?.Status || null;
+    row.purchaseStatus = resOf("purchase")?.Status || null;
     return row;
   });
 
@@ -1237,7 +1445,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
       amount: paid.total,
       amountKey: paid.key,
       byYear: Object.fromEntries(byYear.byYear),
-      hasPdf: hasPdf(res)
+      hasPdf: hasPdf(rawOf(key) || res)
     };
     taxPaidTotal += paid.total;
     for (const [y, v] of byYear.byYear) taxByYear.set(y, (taxByYear.get(y) || 0) + v);
@@ -1251,23 +1459,33 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   const payrollRows = findArray(resOf("payroll")) || [];
   const payrollTotal = sumByKey(payrollRows, ["JigeubGeumAk", "TotalAmount", "SumAmount", "Amount"]).total;
 
-  const diagnostics = results.map((r) => ({
-    key: r.job.key,
-    label: r.job.label,
-    year: r.job.year || null,
-    path: r.job.path,
-    optional: Boolean(r.job.optional),
-    ok: r.res?.Status === "OK",
-    http: r.res?._http ?? null,
-    status: r.res?.Status || null,
-    errorCode: r.res?.ErrorCode ?? null,
-    message: cleanMessage(r.res?.TargetMessage || r.res?.Message) || null,
-    attempts: r.attempts,
-    skipped: Boolean(r.skipped),
-    empty: Boolean(r.emptyLike),
-    rows: (findArray(r.res) || []).length,
-    keys: r.sampleKeys
-  }));
+  const diagnostics = results.map((r) => {
+    const w = Array.isArray(r.windows) ? r.windows : [];
+    const failedWindows = w.filter((x) => !x.ok);
+    return {
+      key: r.group.key,
+      label: r.group.label,
+      path: r.group.path,
+      optional: Boolean(r.group.optional),
+      ok: Boolean(r.ok),
+      http: r.res?._http ?? null,
+      status: r.res?.Status || null,
+      errorCode: r.res?.ErrorCode ?? null,
+      message: cleanMessage(r.res?.TargetMessage || r.res?.Message) || null,
+      // 기간별 조회 결과 — 비고/진단에 "몇 개 기간이 거부됐는지"를 남기기 위해 요약만 보낸다.
+      windows: w.length,
+      okWindows: w.filter((x) => x.ok).length,
+      failedWindows: failedWindows.slice(0, 6).map((x) => ({ year: x.year, errorCode: x.errorCode, message: x.message })),
+      dateFallback: Boolean(r.dateFallback),
+      partial: Boolean(r.partial) || (w.length > 0 && w.filter((x) => x.ok).length < w.length && !r.dateFallback),
+      calls: r.calls ?? null,
+      attempts: r.attempts ?? null,
+      skipped: Boolean(r.skipped),
+      empty: Boolean(r.emptyLike),
+      rows: r.rows ?? (findArray(r.res) || []).length,
+      keys: r.sampleKeys || null
+    };
+  });
 
   const notes = buildHometaxNotes(diagnostics, { nowYear });
 
@@ -1771,8 +1989,10 @@ export default {
           auto_chain: true,
           biz_status: true,
           hometax_auth_object: true,        // 2026-12-10.9: 사업장목록·logincheck·uternaat32 는 {Auth:{…}}
+          hometax_cellphone_alias: true,    // 2026-12-10.10: Auth.UserCellphone(문서 표기) + UserCellphoneNumber 동시
           hometax_dates_plain: true,        // StartDate/EndDate 평문 + 실패 시 암호문 대체 재시도
-          hometax_date_range: "5y",         // 5년 단위(전자세금계산서는 연도별)
+          hometax_date_range: "yearly",     // 2026-12-10.10: 연도별(1년 이내) + 기간 거부 시 자동 반분할
+          hometax_date_fallback: true,      // 모든 기간이 거부되면 날짜 없이 1회(기본 조회창)
           hometax_vat_return: true,         // 부가세 신고서 공급가액(stasAmt) → 연도별 매출 근거
           hometax_amount_keys: ["TotaAmt", "ogntxSbtrPmtTxamt", "totaTrsAmt", "stasAmt"],
           comwel_payroll_years: YEARS_BACK, // 보수총액 신고내역 보험년도별 조회(빈 2년 연속이면 중단)

@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.9" />
+  <meta name="build" content="2026-12-10.10" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -1898,6 +1898,30 @@
       : (won(d.summary.ok) === won(d.summary.total) ? "정상 조회" : "조회 " + d.summary.ok + "/" + d.summary.total + " 성공") +
         (failed.length ? " · 실패 " + failed.length + "건" : "");
 
+    // ── 시트 '비고'(Y열 = detail_json 자리) ──────────────────────────
+    // 화면에는 노출하지 않는다. 실패가 있을 때만 실제 틸코 오류를 2줄로 남겨
+    // 운영 중 "왜 0원인지" 를 시트에서 바로 볼 수 있게 한다.
+    const sigOf = (x) => (x.errorCode || "") + "|" + (x.message || "");
+    const failLines = [];
+    const seenSig = new Set();
+    for (const x of failed) {
+      const sig = sigOf(x);
+      if (seenSig.has(sig) || failLines.length >= 2) continue;
+      seenSig.add(sig);
+      const same = failed.filter((y) => sigOf(y) === sig);
+      const tail = same.length > 1 ? " 외 " + (same.length - 1) + "건" : "";
+      failLines.push(same[0].label + tail + ": " + (x.errorCode ? x.errorCode + " " : "") + (x.message || "사유 미상"));
+    }
+    const dateFallback = diags.filter((x) => x.dateFallback).map((x) => x.label);
+    const partialYears = diags.filter((x) => x.ok && x.windows > 0 && (x.okWindows || 0) < x.windows).map((x) => x.label);
+    let noteText = "";
+    if (failLines.length) noteText = "실패 " + failed.length + "건 — " + failLines.join(" / ");
+    if (partialYears.length) noteText += (noteText ? " · " : "") + "일부 연도만 반영: " + partialYears.join(", ");
+    if (dateFallback.length) noteText += (noteText ? " · " : "") + "기간 지정 거부로 기본기간만: " + dateFallback.join(", ");
+    if (!failed.length && dateFallback.length === 0 && partialYears.length === 0 && won(d.summary && d.summary.failed)) {
+      noteText = "실패 " + won(d.summary.failed) + "건(사유 미상)";
+    }
+
     // 사업자 상태(계속/휴업/폐업) — 폐업 사업장도 경정청구 대상이라 시트에 따로 남긴다.
     const bizState = bizStateOf(data);
 
@@ -1917,8 +1941,8 @@
       help_detail: helpText,
       workers_detail: workersText,
       status_detail: statusText,
-      // 상세 원본 JSON은 시트에 남기지 않는다(사업자상태는 Z~AB열, 나머지는 위 요약 열로 충분).
-      detail_json: "",
+      // 상세 원본 JSON은 시트에 남기지 않는다(Y열은 '비고' — 실패 사유 요약만).
+      detail_json: noteText.slice(0, 480),
       // 시트 전용 열 (사업자상태 / 폐업일자 / 사업자상태 원문)
       biz_status: bizState.sheetStatus,
       biz_closed: bizState.closed ? "Y" : (bizState.status ? "N" : ""),
