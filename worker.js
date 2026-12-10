@@ -1005,6 +1005,8 @@ function firstKeysOf(rows) {
 /** 성공한 파라미터 방식(날짜 평문/암호문, 인증 객체/평면)을 기억해 다음 호출부터 재사용 */
 const dateModeMemo = new Map();
 const authModeMemo = new Map();
+/** 한 번 성공한 날짜 인코딩 — 다른 항목의 첫 시도에도 그대로 쓴다(불필요한 재시도 호출 절약) */
+let preferredDateMode = null;
 
 /** 잡 하나의 요청 본문 (span 이 있으면 StartDate/EndDate 를 붙인다) */
 async function buildJobPayload(session, body, bizEnc, job, mode, span) {
@@ -1101,7 +1103,7 @@ async function runHometaxGroup(session, body, bizEnc, group) {
     };
   }
 
-  let dateMode = dateModeMemo.get(group.path) || "plain";
+  let dateMode = dateModeMemo.get(group.path) || preferredDateMode || "plain";
   let resolved = dateModeMemo.has(group.path);
   // 같은 오류가 두 번 연속 나오면 "이 항목은 기간 지정 자체가 안 된다"로 보고 남은 연도는 건너뛴다
   // (연도마다 똑같이 실패하면 포인트·호출만 낭비된다). 곧바로 날짜 없는 기본 조회로 넘어간다.
@@ -1124,10 +1126,12 @@ async function runHometaxGroup(session, body, bizEnc, group) {
     // 날짜 인코딩은 첫 창에서 한 번만 판별한다(평문이 정본 — 데모 문서 체크박스 기준).
     if (!resolved && out.res && out.res.Status !== "OK" && isParamError(out.res)) {
       const alt = dateMode === "plain" ? "enc" : "plain";
-      const out2 = await fetchSpan(session, body, bizEnc, group, span, alt);
+      // 인코딩 판별용 1회 — 여기서는 쪼개지 않는다(호출 수 보호).
+      const out2 = await fetchSpan(session, body, bizEnc, group, span, alt, 0, false);
       calls += out2.calls;
       if (out2.ok) {
         dateMode = alt;
+        preferredDateMode = alt;
         dateModeMemo.set(group.path, alt);
         out = out2;
       }
