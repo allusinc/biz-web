@@ -61,9 +61,18 @@
  *      SelectGeunrojaGyIryeok/SelectBosuJeopsuList 차감 0건, 500 만 발생).
  *    - `UserGroupFlag`·`IndividualFlag`·`BoheomFg`·`GyStatusCd`·`BoheomYear` 는 평문이 정상.
  *      (평문으로 보내도 500 이 나지 않는 것을 확인)
- *    - `GwanriNo`(법인) 도 같은 이유로 암호화해서 보낸다.
- *    - 가짜 토큰으로는 데이터 API 가 7701001(`일시적인 장애…`)까지만 응답해 실제 데이터 수신은
- *      실계정 승인 1회로만 확정된다(LoginCheck 는 가짜 토큰에도 8801009/OACX_TOKEN_ERROR).
+ *
+ *  ✅ 2026-12-10.7 실측 확정 (api.tilko.net 직접 프로브, work/tilko/probe10.py — 가짜 토큰)
+ *    - 두 데이터 API 는 최상위 `GwanriNo` 필드를 **생략하면 안 된다**. 생략하면 틸코 C# 백엔드가
+ *      널 참조로 죽어 `ErrorCode 7701001` "일시적인 장애가 발생하였습니다" + ErrorLog
+ *      "개체 참조가 개체의 인스턴스로 설정되지 않았습니다" 를 돌려준다(과금 없음).
+ *        · GwanriNo 생략                        → 7701001  (12:13 실테스트 데이터 호출 전부 이 상태)
+ *        · GwanriNo "" (평문, 빈 문자열)         → 8801009 / OACX_TOKEN_ERROR (규격 통과)
+ *        · GwanriNo 더미값 평문·암호문 둘 다      → 8801009 (암호화는 불필요)
+ *    - SelectGeunrojaGyIryeok 은 `GeunrojaNm` 도 함께 보낸다(빈 문자열 허용). 둘 중 GwanriNo 가 핵심.
+ *    - `GeunrojaRgNo`(주민번호)는 아예 보내지 않는다 — 암호화 대상 필드라 빈 문자열도 9910017.
+ *    - 파라미터 검증을 통과한 호출은 토큰 검증에서 실패해도 100P 가 차감된다(16:23 프로브로 확인).
+ *      토큰 검증만 보려는 프로브도 포인트를 쓴다.
  *
  *  ⚠ 2026-12-10 폴링 판정 보강
  *    - 간편인증 앱에서 승인하기 전에는 LoginCheck 가 `토큰 검증 실패`(OACX_TOKEN_ERROR)를 돌려준다.
@@ -91,7 +100,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.5-biz";
+const WORKER_VERSION = "2026-12-10.7-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1113,17 +1122,33 @@ function plainFields(obj) {
 }
 
 /**
+ * 빈 문자열도 그대로 보낸다 — 필드를 **생략**하면 틸코 C# 백엔드가 널 참조로 죽는다.
+ * (2026-12-10 16:23 프로브: `GwanriNo` 생략 → `ErrorCode 7701001`
+ *  "개체 참조가 개체의 인스턴스로 설정되지 않았습니다." / `GwanriNo: ""` → 정상 규격 통과)
+ * undefined·null 만 건너뛴다.
+ */
+function explicitFields(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v === undefined || v === null) continue;
+    out[k] = String(v);
+  }
+  return out;
+}
+
+/**
  * v2.0 공통 요청 본문: Auth(신원 암호화 + 토큰 평문) + 최상위 조건 필드.
  *
- * ⚠ 2026-12-10 실측 정정: 최상위 `BusinessNumber`·`GwanriNo` 는 **AES 암호문**이어야 한다.
+ * ⚠ 2026-12-10 실측 정정: 최상위 `BusinessNumber` 는 **AES 암호문**이어야 한다.
  *   평문 사업자번호를 넣으면 두 데이터 API(SelectGeunrojaGyIryeok / SelectBosuJeopsuList)가
  *   HTTP 500 "An error has occurred." 로 즉시 끊긴다(포인트 차감 없음) — 실제로 12:13 실테스트가
  *   이 값 때문에 데이터 호출 전부 실패했다. 같은 본문에서 BusinessNumber 만 암호화하면
  *   HTTP 500 이 사라지고 정상 응답 경로(200 · 틸코 오류 코드)로 들어간다.
  *   반면 `UserGroupFlag`·`IndividualFlag`·`BoheomFg`·`GyStatusCd`·`BoheomYear` 는 평문이 정상이다
  *   (평문으로 보내도 500 이 나지 않음).
+ *   `GwanriNo`(관리번호)는 **평문**이며 빈 값이어도 키를 반드시 보낸다(생략 시 7701001) — 아래 extraExplicit 참고.
  */
-async function comwelPayload(aesKey, body, extraPlain = {}, extraEnc = {}) {
+async function comwelPayload(aesKey, body, extraPlain = {}, extraEnc = {}, extraExplicit = {}) {
   const { group, individual } = comwelFlags(body);
   const auth = {
     ...(await encryptFields(
@@ -1147,7 +1172,9 @@ async function comwelPayload(aesKey, body, extraPlain = {}, extraEnc = {}) {
     UserGroupFlag: group,
     IndividualFlag: individual,
     ...plainFields(extraPlain),
-    ...(await encryptFields(extraEnc, aesKey))
+    ...(await encryptFields(extraEnc, aesKey)),
+    // 빈 문자열이라도 반드시 실려야 하는 필드(생략 시 7701001)
+    ...explicitFields(extraExplicit)
   };
 }
 
@@ -1156,9 +1183,13 @@ async function comwelLoginCheck(apiKey, body) {
   return callTilko(apiKey, "/api/v2.0/KcomwelSimpleAuth/LoginCheck", (aesKey) => comwelPayload(aesKey, body));
 }
 
-/** 고용·산재토탈 데이터 호출 (path + 최상위 조건 필드: 평문/암호문 분리) */
-async function comwelDataCall(apiKey, body, path, extraPlain = {}, extraEnc = {}) {
-  return callTilko(apiKey, path, (aesKey) => comwelPayload(aesKey, body, extraPlain, extraEnc));
+/**
+ * 고용·산재토탈 데이터 호출 (path + 최상위 조건 필드: 평문/암호문/빈 문자열 명시 분리)
+ * extraExplicit 은 값을 비우더라도 키를 반드시 보낸다 — SelectGeunrojaGyIryeok 의 `GwanriNo`,
+ * SelectBosuJeopsuList 의 `GwanriNo` 가 여기에 해당한다(생략 시 7701001).
+ */
+async function comwelDataCall(apiKey, body, path, extraPlain = {}, extraEnc = {}, extraExplicit = {}) {
+  return callTilko(apiKey, path, (aesKey) => comwelPayload(aesKey, body, extraPlain, extraEnc, extraExplicit));
 }
 
 /** 토큰 자체가 검증되지 않은 응답(만료·재사용·위조) — 승인 대기와 구분해 재요청을 안내한다. */
@@ -1352,8 +1383,9 @@ export default {
           biz_no_fallback: true,
           comwel_v2_spec: true,
           comwel_auth_scope: "identity-only",   // Auth=신원+토큰, 플래그·조건은 최상위
-          comwel_auth_encrypted: "identity+businessno", // 암호화: IdentityNumber·UserName·UserCellphoneNumber·BusinessNumber·GwanriNo
+          comwel_auth_encrypted: "identity+businessno", // 암호화: IdentityNumber·UserName·UserCellphoneNumber·BusinessNumber
           comwel_bizno_encrypted: true,         // 2026-12-10: 평문 사업자번호 => 틸코 HTTP 500 (실측)
+          comwel_gwanri_explicit: true,         // 2026-12-10.7: GwanriNo 빈 문자열도 항상 전송(생략 시 7701001)
           comwel_status_poll: true,
           comwel_pending_grace_ms: COMWEL_TOKEN_GRACE_MS,
           comwel_reason_detail: true,   // LoginCheck 실제 사유를 message/detail로 전달
@@ -1706,11 +1738,17 @@ export default {
         // 로그인 대상 사업장의 주체 구분 (사업장=1, 대표자=1)
         const { group, individual } = comwelFlags(body);
         // Auth 객체에는 신원·토큰만. 최상위에서
-        //   암호화: BusinessNumber·GwanriNo (평문이면 틸코가 HTTP 500으로 끊는다 — 2026-12-10 실측)
-        //   평문  : UserGroupFlag·IndividualFlag·BoheomFg·GyStatusCd·BoheomYear
+        //   암호화: BusinessNumber (평문이면 틸코가 HTTP 500으로 끊는다 — 2026-12-10 실측)
+        //   평문  : UserGroupFlag·IndividualFlag·BoheomFg·GyStatusCd·BoheomYear·GwanriNo·GeunrojaNm
+        //   ⚠ GwanriNo 는 **빈 값이어도 반드시** 보낸다(생략하면 7701001 널 참조). 암호화하지 않는다.
+        //     · GwanriNo "" + GeunrojaNm ""  → 8801009/OACX_TOKEN_ERROR (규격 통과, 16:23 프로브)
+        //     · GwanriNo 생략               → 7701001 (개체 참조 오류)
+        //   ⚠ GeunrojaRgNo(주민번호)는 보내지 않는다 — 빈 문자열도 암호화 필드라 9910017 복호화 오류.
         const commonPlain = { BoheomFg: "2", GyStatusCd: "3" }; // 산재+고용 전체 / 고용+종료+휴직 전체
         const commonEnc = { BusinessNumber: bizNo }; // 사업자번호(암호화)
-        if (body.gwanriNo) commonEnc.GwanriNo = String(body.gwanriNo); // 관리번호(법인만, 암호화)
+        const gwanriNo = body.gwanriNo ? String(body.gwanriNo) : "";
+        const geuExplicit = { GwanriNo: gwanriNo, GeunrojaNm: "" };
+        const bosuExplicit = { GwanriNo: gwanriNo };
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
@@ -1741,7 +1779,8 @@ export default {
           body,
           "/api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok",
           commonPlain,
-          commonEnc
+          commonEnc,
+          geuExplicit
         );
         const workerRows = findArray(worker) || [];
 
@@ -1752,7 +1791,8 @@ export default {
           body,
           "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList",
           { BoheomYear: boheomYear },
-          commonEnc
+          commonEnc,
+          bosuExplicit
         );
         const payrollRows = findArray(payroll) || [];
 
@@ -1796,7 +1836,8 @@ export default {
                 boheomFg: commonPlain.BoheomFg,
                 gyStatusCd: commonPlain.GyStatusCd,
                 businessNumberEncrypted: true,
-                gwanriNoEncrypted: Boolean(commonEnc.GwanriNo)
+                gwanriNoSent: true,
+                gwanriNoPlain: gwanriNo,
               }
             }
           });
