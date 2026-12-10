@@ -2040,6 +2040,8 @@
       liveMetro = est.basis.metro !== false;
     }
 
+    // 담당자명은 인증 요청 응답에서 이미 받지만, 화면 새로고침 등으로 비었으면 조회 응답 값으로 보충한다.
+    if (data.staffName) liveStaffName = String(data.staffName).trim();
     const fields = buildDetail(data);
     lastLiveDetail = fields;
     lastLiveBizType = bizType || "";
