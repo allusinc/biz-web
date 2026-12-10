@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-09.4" />
+  <meta name="build" content="2026-12-10.2" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -852,7 +852,7 @@
     </div>
     <ul class="hero-points">
       <li>최근 5년 소급 검토</li>
-      <li>홈택스 간편인증 연동</li>
+      <li>간편인증 연동</li>
       <li>정밀 검토 무료</li>
     </ul>
   </div>
@@ -860,14 +860,14 @@
 
 <main class="container" id="refund">
   <div class="mode-tabs" id="refundTabs">
-    <button type="button" class="mode-tab active" id="tabLive" aria-label="홈택스 간편인증 조회" onclick="switchMode('live')"><span class="tab-full">🔍 홈택스 간편인증 조회</span><span class="tab-short">🔍 간편인증 조회</span></button>
+    <button type="button" class="mode-tab active" id="tabLive" aria-label="간편인증 조회" onclick="switchMode('live')"><span class="tab-full">🔍 간편인증 조회</span><span class="tab-short">🔍 간편인증 조회</span></button>
     <button type="button" class="mode-tab" id="tabSim" aria-label="1분 예상 시뮬레이터" onclick="switchMode('sim')"><span class="tab-full">⚡ 1분 예상 시뮬레이터</span><span class="tab-short">⚡ 1분 시뮬레이터</span></button>
     <button type="button" class="mode-tab" id="tabGuide" aria-label="경정청구 안내" onclick="switchMode('guide')"><span class="tab-full">📖 경정청구 안내</span><span class="tab-short">📖 경정청구 안내</span></button>
   </div>
 
   <!-- LIVE HOMETAX SECTION -->
   <section class="card" id="liveSection">
-    <h2 class="card-title"><span class="accent">홈택스 간편인증</span> 실제 내역 조회</h2>
+    <h2 class="card-title"><span class="accent">간편인증</span> 실제 내역 조회</h2>
     <p class="card-sub">국세청 홈택스 사업자 정보·종합소득세 신고 내역을 실시간으로 불러와 환급 가능 여부를 확인합니다.</p>
 
     <div class="section-label">간편인증 수단 선택</div>
@@ -1121,7 +1121,7 @@
       </div>
       <div class="field">
         <label for="email">결과 안내 이메일</label>
-        <input id="email" type="email" placeholder="000@000.com" />
+        <input id="email" type="email" placeholder="000@000.com" oninvalid="this.setCustomValidity('이메일 주소를 확인해 주세요. 바른 이메일 형식이 아닙니다.')" oninput="this.setCustomValidity(''); this.classList.remove('input-invalid'); (function(e){ if (e && e.textContent.indexOf('이메일 주소를 확인') === 0) e.classList.add('hidden'); })(document.getElementById('formError'));" />
       </div>
       <div class="field">
         <label for="industry">업종</label>
@@ -1413,6 +1413,18 @@
       return;
     }
 
+    // 이메일은 선택 입력 — 값이 있을 때만 형식을 본다(빈 값은 그대로 통과).
+    const emailEl = document.getElementById("email");
+    emailEl.setCustomValidity("");
+    if (email && !/^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/.test(email)) {
+      emailEl.setCustomValidity("이메일 주소를 확인해 주세요. 바른 이메일 형식이 아닙니다.");
+      errEl.textContent = "이메일 주소를 확인해 주세요. 바른 이메일 형식이 아닙니다.";
+      errEl.classList.remove("hidden");
+      emailEl.classList.add("input-invalid");
+      emailEl.focus();
+      return;
+    }
+
     const btn = document.getElementById("submitBtn");
     btn.disabled = true;
     btn.textContent = "접수 중...";
@@ -1607,16 +1619,8 @@
     }
   });
 
-  // 지난번에 조회한 사업자번호가 브라우저에 남아 있으면 칸에 미리 채워 둔다.
-  // (칸은 비어 있는데 저장값으로 조회되는 일이 없도록, 실제 쓰일 번호를 눈에 보이게 한다)
-  (function prefillLiveBizNo() {
-    const el = document.getElementById("liveBizNo");
-    if (!el || el.value) return;
-    let saved = "";
-    try { saved = localStorage.getItem("taxrefund_bizNo") || localStorage.getItem("bizpartners_bizNo") || ""; } catch (e) { saved = ""; }
-    const d = String(saved).replace(/[^0-9]/g, "");
-    if (d.length === 10) el.value = d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5);
-  })();
+  // 사업자등록번호 칸은 비워 두고 placeholder만 보여 준다.
+  // (지난번 입력값을 localStorage에서 되살리지 않는다 — 남의 번호가 미리 채워져 보이면 안 된다)
 
   // /#faq 처럼 안내 섹션 주소로 바로 들어와도 그 탭이 열려 있도록 한다.
   (function openHashTab() {
@@ -1751,12 +1755,10 @@
   let lastLiveDetail = null;
   let lastLiveBizType = "";
 
-  /** 사업자등록번호: 입력값 → 지난번 성공값(localStorage) 순 */
+  /** 사업자등록번호: 화면에 입력된 값만 쓴다 (저장값으로 대신 채우지 않는다) */
   function liveBizNoValue() {
     const el = document.getElementById("liveBizNo");
-    let v = (el && el.value ? el.value : "").replace(/[^0-9]/g, "");
-    if (!v) v = ((localStorage.getItem("taxrefund_bizNo") || localStorage.getItem("bizpartners_bizNo")) || "").replace(/[^0-9]/g, "");
-    return v;
+    return (el && el.value ? el.value : "").replace(/[^0-9]/g, "");
   }
 
   /** 홈택스 조회 결과에서 확인된 사업자번호 (선택 사업장 → 조회 결과 → 입력값 순) */
@@ -1769,7 +1771,6 @@
   function liveBizNoRemember(bizNo) {
     const d = String(bizNo || "").replace(/[^0-9]/g, "");
     if (d.length === 10) {
-      try { localStorage.setItem("taxrefund_bizNo", d); } catch (e) {}
       const el = document.getElementById("liveBizNo");
       if (el && !el.value) el.value = d;
     }
