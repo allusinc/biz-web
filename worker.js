@@ -1218,7 +1218,8 @@ export default {
           auth_probe_fallback: true,
           biz_no_fallback: true,
           comwel_v2_spec: true,
-          comwel_auth_encrypted: true,
+          comwel_auth_scope: "identity-only",   // Auth=신원+토큰, 플래그·조건은 최상위
+          comwel_auth_encrypted: false,         // 암호화는 IdentityNumber·UserName·UserCellphoneNumber 만
           comwel_status_poll: true,
           auto_chain: true,
           biz_status: true
