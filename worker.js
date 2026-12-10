@@ -85,7 +85,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.3-biz";
+const WORKER_VERSION = "2026-12-10.4-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1257,7 +1257,7 @@ function comwelFailReason(res) {
     8801027: "조회 요청 형식이 맞지 않아 근로복지공단 조회를 하지 못했습니다(오류 코드 8801027)."
   };
   if (code && map[code]) return map[code];
-  if (res._http === 500) return "근로복지공단 조회 서버가 요청을 처리하지 못했습니다(HTTP 500).";
+  if (res._http === 500) return "근로복지공단 조회 서버가 요청을 처리하지 못했습니다(오류 코드 500).";
   return null;
 }
 
