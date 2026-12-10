@@ -171,6 +171,7 @@ const STAFF_GATED_PATHS = [
   "/api/hometax/auth",
   "/api/hometax/check",
   "/api/comwel/auth",
+  "/api/comwel/status", // LoginCheck = 20P/회 — 승인 확인 폴링도 막아 둔다
   "/api/comwel/check"
 ];
 
@@ -1501,7 +1502,7 @@ function buildHometaxNotes(diagnostics, { nowYear }) {  const notes = [];
       });
   } else if (diagnostics.some((d) => d.ok) && !emptyData.length) {
     const empty = diagnostics.filter((d) => d.ok && (d.key === "sales" || d.key === "purchase") && !d.keys?.length);
-    if (empty.length) notes.push(`${empty.length}개 연도의 전자세금계산서 내역이 없습니다(미발급·거래 없음).`);
+    if (empty.length) notes.push("전자세금계산서 매출·매입 내역이 없습니다(미발급·거래 없음 — 배달·카드 매출 위주 업종은 대개 없습니다).");
   }
 
   const payroll = diagnostics.find((d) => d.key === "payroll");
@@ -1536,6 +1537,19 @@ const DIAG_SHORT = {
   purchase: "세금매입",
   payroll: "지급"
 };
+/** OK 인데 행이 0개일 때 응답 모양을 한 눈에 — 다음 조회에서 원인을 좁히는 단서가 된다 */
+function describeHometaxShape(res) {
+  if (!res || typeof res !== "object") return "";
+  const r = res.Result;
+  let rt;
+  if (r === undefined) rt = "none";
+  else if (r === null) rt = "null";
+  else if (Array.isArray(r)) rt = `arr${r.length}`;
+  else if (typeof r === "object") rt = `obj{${Object.keys(r).slice(0, 4).join(",")}}`;
+  else rt = typeof r;
+  const top = Object.keys(res).filter((k) => !k.startsWith("_") && k !== "Result").slice(0, 4).join(",");
+  return `R:${rt}${top ? ` top[${top}]` : ""}`.slice(0, 80);
+}
 function buildHometaxDiagLine(diagnostics) {
   if (!Array.isArray(diagnostics) || !diagnostics.length) return "";
   const parts = diagnostics.map((d) => {
@@ -1544,11 +1558,10 @@ function buildHometaxDiagLine(diagnostics) {
     const extra = d.ok ? String(d.rows ?? 0) : d.errorCode ? String(d.errorCode) : "-";
     return `${tag}${mark}${extra}`;
   });
-  const withKeys =
-    diagnostics.find((d) => d.ok && d.key !== "help" && Array.isArray(d.keys) && d.keys.length) ||
-    diagnostics.find((d) => d.ok && Array.isArray(d.keys) && d.keys.length);
-  const keys = withKeys ? ` · ${DIAG_SHORT[withKeys.key] || withKeys.key}키[${withKeys.keys.slice(0, 6).join(",")}]` : "";
-  return (`진단 ${parts.join(" ")}${keys}`).slice(0, 240);
+  // 0행으로 성공한 항목이 있으면 그 중 하나의 응답 모양을 붙인다(파싱 실패와 자료 없음 구분).
+  const emptyOk = diagnostics.find((d) => d.ok && (d.rows || 0) === 0 && d.shape);
+  const shape = emptyOk ? ` · ${DIAG_SHORT[emptyOk.key] || emptyOk.key} ${emptyOk.shape}` : "";
+  return (`진단 ${parts.join(" ")}${shape}`).slice(0, 300);
 }
 
 async function collectHometax(session, body, bizNo, opts = {}) {
@@ -1694,7 +1707,8 @@ async function collectHometax(session, body, bizNo, opts = {}) {
       skipped: Boolean(r.skipped),
       empty: Boolean(r.emptyLike),
       rows: r.rows ?? (findArray(r.res) || []).length,
-      keys: r.sampleKeys || null
+      keys: r.sampleKeys || null,
+      shape: Boolean(r.ok) && (r.rows || 0) === 0 ? describeHometaxShape(r.res) : null
     };
   });
 
@@ -2376,6 +2390,23 @@ export default {
           if (cls === "ok") {
             bizSummary = summarizeBiz(bizRes);
             authState = "ok";
+            // 목록이 여전히 비었으면 다른 사업자 조회 엔드포인트(mybizinfo)를 한 번만 더 본다.
+            // (필드 별칭도 다르고, 계정에 따라 돌려주는 목록이 다르다 — 0건보다는 낫다.)
+            if (!(bizSummary.allBiz || []).length) {
+              const alt = await sendHometaxAuthFamily(
+                session,
+                body,
+                "/api/v1.0/hometaxsimpleauth/mybizinfo",
+                { wantRows: true }
+              );
+              if (alt?.Status === "OK") {
+                const altSummary = summarizeBiz(alt);
+                if ((altSummary.allBiz || []).length) {
+                  bizSummary = altSummary;
+                  bizSource = "hometax(mybizinfo)";
+                }
+              }
+            }
           } else if (cls === "pending") {
             authState = "pending";
             authMessage = bizMessage || authMessage;
