@@ -66,7 +66,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-09.4-biz";
+const WORKER_VERSION = "2026-12-10.1-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1050,17 +1050,23 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
 /* ------------------------------------------------------------------ */
 
 /**
- * 고용·산재토탈서비스 — 틸코 공식 문서(2026-12-09 확인) v2.0 규격.
+ * 고용·산재토탈서비스 — 틸코 공식 v2.0 규격.
+ * (2026-12-10 데모 페이지 "Json 형식으로 보기" 원문으로 확정. 이전 문서 요약의
+ *  "Auth 전 필드 암호화" 표기는 잘못된 안내였다 — 실제 요청 템플릿은 아래와 같다.)
  *
- *  POST /api/v2.0/KcomwelSimpleAuth/SimpleAuthRequest   (평면 필드)
- *      필수 IdentityNumber·PrivateAuthType·UserName·UserCellphoneNumber
- *  POST /api/v2.0/KcomwelSimpleAuth/LoginCheck          (Auth 객체, 20P)
- *      필수 + UserGroupFlag·IndividualFlag
- *  POST /api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok (Auth 객체, 100P)
- *      필수 + UserGroupFlag·IndividualFlag, 사업장 로그인은 BusinessNumber, 법인은 GwanriNo
- *      선택 BoheomFg(0산재/1고용/2전체), GyStatusCd(0/1/2/3전체), GeunrojaNm, GeunrojaRgNo
- *  POST /api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList  (Auth 객체, 100P)
- *      필수 + BusinessNumber·BoheomYear(YYYY), 법인은 GwanriNo
+ *  SimpleAuthRequest   { IdentityNumber:ENC, PrivateAuthType, UserName:ENC, UserCellphoneNumber:ENC }   (평면)
+ *  LoginCheck          { Auth: { IdentityNumber:ENC, PrivateAuthType, UserName:ENC, UserCellphoneNumber:ENC,
+ *                                Token, CxId, TxId, ReqTxId }, UserGroupFlag, IndividualFlag }
+ *  SelectGeunrojaGyIryeok { Auth: {…}, BusinessNumber, UserGroupFlag, IndividualFlag,
+ *                                GwanriNo, BoheomFg, GyStatusCd, GeunrojaNm, GeunrojaRgNo:ENC }
+ *  SelectBosuJeopsuList   { Auth: {…}, BusinessNumber, UserGroupFlag, IndividualFlag, BoheomYear, GwanriNo }
+ *
+ * 핵심 두 가지
+ *  1) Auth 객체에는 신원(주민번호·성명·휴대폰)과 간편인증 토큰만 들어간다.
+ *     UserGroupFlag·IndividualFlag·BusinessNumber·BoheomYear 등은 Auth 밖 최상위 필드다.
+ *  2) 암호화 대상은 IdentityNumber·UserName·UserCellphoneNumber 뿐이다.
+ *     PrivateAuthType·토큰·플래그·사업자번호·보험구분은 평문으로 보낸다.
+ *     (암호문을 평문 자리에 넣으면 틸코가 HTTP 500 "An error has occurred." 로 끊는다.)
  *
  * 로그인 대상은 사업장(1), 주체는 대표자(1)를 기본으로 한다(개인사업자 자가조회).
  * reqBody 에 userGroupFlag / individualFlag / gwanriNo 를 넣으면 그 값이 우선한다.
@@ -1072,39 +1078,62 @@ function comwelFlags(body) {
   };
 }
 
-/** 데이터·로그인확인 API 공통 Auth 객체 (틸코 v2.0 문서: 모든 문자열 필드가 [암호화]) */
-async function comwelAuthObject(aesKey, body) {
+/** 빈 값은 아예 보내지 않는다(틸코가 빈 문자열도 파라미터로 읽는다) */
+function plainFields(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    if (v !== undefined && v !== null && v !== "") out[k] = String(v);
+  }
+  return out;
+}
+
+/**
+ * v2.0 공통 요청 본문: Auth(신원 암호화 + 토큰 평문) + 최상위 조건 필드(평문).
+ * extraPlain 은 최상위로, Auth 객체에는 신원·토큰만 둔다.
+ */
+async function comwelPayload(aesKey, body, extraPlain = {}) {
   const { group, individual } = comwelFlags(body);
-  const auth = await encryptFields(
-    {
-      IdentityNumber: digits(body.jumin || body.juminFormatted),
+  const auth = {
+    ...(await encryptFields(
+      {
+        IdentityNumber: digits(body.jumin || body.juminFormatted),
+        UserName: body.userName,
+        UserCellphoneNumber: digits(body.phone)
+      },
+      aesKey
+    )),
+    ...plainFields({
       PrivateAuthType: String(body.authType ?? "0"),
-      UserName: body.userName,
-      UserCellphoneNumber: digits(body.phone),
       Token: body.token,
       CxId: body.cxId,
       TxId: body.txId,
-      ReqTxId: body.reqTxId,
-      UserGroupFlag: group,
-      IndividualFlag: individual
-    },
-    aesKey
-  );
-  return { Auth: auth };
+      ReqTxId: body.reqTxId
+    })
+  };
+  return {
+    Auth: auth,
+    UserGroupFlag: group,
+    IndividualFlag: individual,
+    ...plainFields(extraPlain)
+  };
 }
 
 /** 고용·산재토탈 인증 승인 여부 (20P) */
 async function comwelLoginCheck(apiKey, body) {
-  return callTilko(apiKey, "/api/v2.0/KcomwelSimpleAuth/LoginCheck", (aesKey) => comwelAuthObject(aesKey, body));
+  return callTilko(apiKey, "/api/v2.0/KcomwelSimpleAuth/LoginCheck", (aesKey) => comwelPayload(aesKey, body));
 }
 
-/** 고용·산재토탈 데이터 호출 (path + 추가 필드, 추가 필드도 전부 암호화) */
-async function comwelDataCall(apiKey, body, path, extraEnc = {}) {
-  return callTilko(apiKey, path, async (aesKey) => {
-    const payload = await comwelAuthObject(aesKey, body);
-    Object.assign(payload.Auth, await encryptFields(extraEnc, aesKey));
-    return payload;
-  });
+/** 고용·산재토탈 데이터 호출 (path + 최상위 조건 필드, 조건 필드는 평문) */
+async function comwelDataCall(apiKey, body, path, extraPlain = {}) {
+  return callTilko(apiKey, path, (aesKey) => comwelPayload(aesKey, body, extraPlain));
+}
+
+/** 토큰 자체가 검증되지 않은 응답(만료·재사용·위조) — 승인 대기와 구분해 재요청을 안내한다. */
+function isTokenExpired(res) {
+  if (!res) return false;
+  const code = String(res.TargetCode || "");
+  const msg = String(res.TargetMessage || res.Message || "");
+  return /OACX_TOKEN_ERROR/i.test(code) || /토큰 검증 실패/.test(msg);
 }
 
 /** 승인 전 응답(토큰 검증 실패·미인증) 판별 */
@@ -1493,15 +1522,21 @@ export default {
         const body = await request.json();
         const res = await comwelLoginCheck(env.TILKO_API_KEY, body);
         const approved = res.Status === "OK" && !(res.Result === false || res.Result === "false");
+        // 토큰이 만료·무효면 몇 번을 기다려도 승인되지 않으므로 다시 요청하도록 안내한다.
+        const expired = !approved && isTokenExpired(res);
         // 사유 없는 500("An error has occurred.")은 승인 전과 구분할 수 없으므로 대기로 본다.
-        const pending = !approved && (isAuthPending(res) || res.Status === "OK" || isGenericTilkoError(res));
+        const pending = !approved && !expired && (isAuthPending(res) || res.Status === "OK" || isGenericTilkoError(res));
         return json({
           ok: true,
           authenticated: Boolean(approved),
           pending,
+          expired,
+          retry: expired,
           status: res.Status || null,
           errorCode: res.ErrorCode ?? null,
-          message: pending
+          message: expired
+            ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청해 주세요."
+            : pending
             ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다."
             : "고용·산재토탈 인증 상태를 확인하지 못했습니다.",
           diagnostics: tilkoDiag(res)
@@ -1527,22 +1562,27 @@ export default {
 
         // 로그인 대상 사업장의 주체 구분 (사업장=1, 대표자=1)
         const { group, individual } = comwelFlags(body);
-        // 틸코 v2.0 문서상 Auth 객체와 데이터 필드는 모두 AES 암호화 대상이다.
-        const commonEnc = { BusinessNumber: bizNo }; // 사업자번호
-        const commonPlain = body.gwanriNo ? { GwanriNo: String(body.gwanriNo) } : {}; // 관리번호(법인만)
+        // Auth 객체에는 신원·토큰만, 사업자번호·관리번호는 최상위 평문 필드다.
+        const commonTop = { BusinessNumber: bizNo }; // 사업자번호
+        if (body.gwanriNo) commonTop.GwanriNo = String(body.gwanriNo); // 관리번호(법인만)
 
         // 1) 승인 확인 (20P) — 승인 전에 데이터를 호출하면 100P×2를 버리게 된다.
         const login = await comwelLoginCheck(env.TILKO_API_KEY, body);
         const approved = login.Status === "OK" && !(login.Result === false || login.Result === "false");
         if (!approved) {
-          const pending = isAuthPending(login) || login.Status === "OK" || isGenericTilkoError(login);
+          const expired = isTokenExpired(login);
+          const pending = !expired && (isAuthPending(login) || login.Status === "OK" || isGenericTilkoError(login));
           return json({
             ok: false,
             authenticated: false,
             pending,
+            expired,
+            retry: expired,
             status: login.Status || null,
             errorCode: login.ErrorCode ?? null,
-            message: pending
+            message: expired
+              ? "간편인증 유효시간이 지났습니다. 고용·산재토탈 간편인증을 다시 요청한 뒤 승인해 주세요."
+              : pending
               ? "아직 고용·산재토탈 인증 승인이 확인되지 않았습니다. 스마트폰에서 승인한 뒤 다시 시도해 주세요."
               : "고용·산재토탈 인증을 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.",
             diagnostics: tilkoDiag(login)
@@ -1551,8 +1591,7 @@ export default {
 
         // 2) 근로자 고용정보 현황 (100P)
         const worker = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectGeunrojaGyIryeok", {
-          ...commonEnc,
-          ...commonPlain,
+          ...commonTop,
           BoheomFg: "2", // 산재+고용 전체
           GyStatusCd: "3" // 고용+종료+휴직 전체
         });
@@ -1561,8 +1600,7 @@ export default {
         // 3) 보수총액 신고내역 (100P) — BoheomYear(YYYY) 필수
         const boheomYear = digits(body.boheomYear) || String(new Date().getFullYear() - 1);
         const payroll = await comwelDataCall(env.TILKO_API_KEY, body, "/api/v2.0/KcomwelSimpleAuth/SelectBosuJeopsuList", {
-          ...commonEnc,
-          ...commonPlain,
+          ...commonTop,
           BoheomYear: boheomYear
         });
         const payrollRows = findArray(payroll) || [];
