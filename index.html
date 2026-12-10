@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.6" />
+  <meta name="build" content="2026-12-10.7" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -1135,7 +1135,7 @@
       </div>
       <div class="field">
         <label for="refCode">담당자</label>
-        <input id="refCode" type="text" placeholder="000 (담당자명)" />
+        <input id="refCode" type="text" placeholder="000" />
       </div>
 
       <label class="consent-box">
@@ -2442,10 +2442,9 @@
     if (liveSession) {
       document.getElementById("ownerName").value = liveSession.userName;
       document.getElementById("phone").value = formatPhone(liveSession.phone);
-      if (liveSession.juminFormatted) {
-        document.getElementById("refCode").value = "주민번호: " + liveSession.juminFormatted;
-      }
     }
+    // 담당자 칸은 늘 비워 둔다 — 간편인증으로 받은 주민번호 같은 개인정보를 여기 채우지 않는다(기본값 000).
+    document.getElementById("refCode").value = "";
     // 상호를 확인하지 못해 "사업자번호 000-00-00000" 으로 표시된 경우 상호 칸은 비워 둔다.
     if (bizName && bizName !== "(상호 미확인)" && !/^사업자번호\s/.test(bizName)) document.getElementById("bizName").value = bizName;
     if (bizNo && bizNo !== "-") document.getElementById("bizNo").value = fmtBizNo(bizNo);
