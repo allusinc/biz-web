@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.7" />
+  <meta name="build" content="2026-12-10.8" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -1430,23 +1430,28 @@
     btn.textContent = "접수 중...";
 
     const receiptNo = "FR-" + new Date().toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000);
-    // 홈택스 조회 뒤 신청한 건이면 시뮬레이터 기본값이 섮이지 않도록 조회 결과를 적는다.
-    const diagSummary = lastLiveDetail
-      ? "홈택스 조회 후 신청 · " + (lastLiveDetail.est_range || "")
-      : selectedRegion + " / 청년+" + youthCount + " 일반+" + generalCount + " / 예상: " + lastEstimateText;
+    // 홈택스 조회 뒤 신청한 건이면 조회한 사업자 유형을, 시뮬레이터 신청이면 고른 유형·지역을 적는다.
+    const liveType = lastLiveDetail ? sheetTaxType(lastLiveBizType) : "";
+    const corpType = lastLiveDetail
+      ? (lastLiveDetail.biz_closed === "Y" ? "[폐업사업장] " : "") + (liveType ? liveType + " · 홈택스 조회" : "홈택스 조회")
+      : selectedType + " (" + selectedRegion + ")";
+    // 직원여부: 확인된 인원 한 줄. 인원을 못 받았으면 조회 완료만 남긴다(예상 환급구간은 따로 저장된다).
+    const workerLine = lastLiveDetail
+      ? (lastLiveDetail.workers_detail && lastLiveDetail.workers_detail !== "미확인"
+          ? lastLiveDetail.workers_detail
+          : "홈택스 조회 완료")
+      : sheetWorkers(youthCount, generalCount);
 
     const payload = {
       receipt_no: receiptNo,
-      corp_type: lastLiveDetail && lastLiveBizType
-        ? (lastLiveDetail.biz_closed === "Y" ? "[폐업사업장] " : "") + lastLiveBizType + " (홈택스 조회)"
-        : selectedType + " (" + selectedRegion + ")",
+      corp_type: corpType,
       owner_name: ownerName,
-      biz_name: bizName,
-      biz_no: bizNo,
+      biz_name: sheetBizName(bizName),
+      biz_no: sheetBizNo(bizNo),
       phone: phone,
-      email: email,
+      email: sheetText(email),
       industry: industry,
-      has_employees: diagSummary,
+      has_employees: workerLine,
       ref_code: refCode
     };
 
@@ -1536,18 +1541,24 @@
   async function saveAuthToSheet(stage, extra = {}) {
     if (!WEBHOOK_URL || WEBHOOK_URL.startsWith("YOUR_") || !liveSession) return;
     const provider = authProviderNames[liveSession.authType] || liveSession.authType;
-      const payload = {
+    const fields = extra.fields || {};
+    const workers = sheetText(fields.workers_detail);
+    // 시트에는 업무에 쓰는 값만 남긴다 — 주민등록번호는 보내지 않고(업종 칸 비움),
+    // 상호·주소가 확인되지 않았으면 빈 칸, 직원여부는 인원 한 줄만 적는다.
+    const payload = {
       receipt_no: (stage === "완료" ? "AUTH-OK-" : "AUTH-REQ-") + new Date().toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000),
-      corp_type: (extra.fields && extra.fields.biz_closed === "Y" ? "[폐업사업장] " : "") + "간편인증-" + stage + "(" + provider + ")",
+      corp_type: (fields.biz_closed === "Y" ? "[폐업사업장] " : "") + "간편인증 " + stage + " (" + provider + ")",
       owner_name: liveSession.userName,
-      biz_name: extra.bizName || (stage === "요청" ? "(인증 진행중)" : "(등록된 사업장 없음)"),
-      biz_no: extra.bizNo || "",
+      biz_name: stage === "요청" ? "" : sheetBizName(extra.bizName),
+      biz_no: sheetBizNo(extra.bizNo || liveBizNoValue()),
       phone: formatPhone(liveSession.phone),
-      email: extra.addr || "",
-      industry: "주민번호: " + liveSession.juminFormatted,
-      has_employees: extra.detail || (stage === "요청" ? "간편인증 요청" : "홈택스 인증완료"),
+      email: stage === "요청" ? "" : sheetText(extra.addr),
+      industry: "",
+      has_employees: stage === "요청"
+        ? "간편인증 요청"
+        : (workers ? workers : "홈택스 조회 완료"),
       ref_code: "",
-      ...(extra.fields || {})
+      ...fields
     };
     try {
       await fetch(WEBHOOK_URL, {
@@ -1786,6 +1797,40 @@
     return d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : String(v == null ? "" : v);
   }
 
+  // ── 시트에 넣을 값 정리 ──────────────────────────────────────────
+  // 시트는 사람이 읽는 접수대장이라 빈 값·대시·"사업자번호 …" 같은 자리표시자·
+  // 중복 표기는 넣지 않는다(칸 자체는 비워 두고, 내용이 있는 칸만 채운다).
+  function sheetText(v) {
+    const s = String(v == null ? "" : v).trim();
+    return (s === "-" || s === "—" || s === "(미확인)") ? "" : s;
+  }
+
+  /** 사업자번호는 000-00-00000 으로 통일 (여러 개면 ", "로 잇는다) */
+  function sheetBizNo(v) {
+    return String(v == null ? "" : v).split(/\s*,\s*/).map(fmtBizNo).filter(Boolean).join(", ");
+  }
+
+  /** 상호를 확인하지 못했을 때 넣던 자리표시자는 빈 칸으로 (사업자번호는 따로 저장된다) */
+  function sheetBizName(v) {
+    const s = sheetText(v);
+    if (!s) return "";
+    if (/^사업자번호\s/.test(s) || /등록된 사업장 없음|사업장 확인 중/.test(s)) return "";
+    return s;
+  }
+
+  /** 홈택스 사업자 유형(일반과세자·법인 등). "직접 입력한 사업자번호로 조회" 같은 조회 방식 문구는 유형이 아니다 */
+  function sheetTaxType(v) {
+    const s = sheetText(v);
+    if (!s) return "";
+    if (/직접 입력|조회|미확인/.test(s)) return "";
+    return s;
+  }
+
+  /** 근로자 인원 한 줄 (청년 0명 / 그 외 1명) */
+  function sheetWorkers(youth, general) {
+    return "청년 " + (Number(youth) || 0) + "명 / 그 외 " + Math.max(Number(general) || 0, 0) + "명";
+  }
+
   function fmtWon(n) {
     const v = Math.round(Number(n) || 0);
     if (v >= 100000000) {
@@ -1824,7 +1869,10 @@
     else estText = "약 " + fmtWon(minMan * 10000) + " ~ " + fmtWon(maxMan * 10000);
 
     const won = (n) => Number(n || 0);
-    const yearLines = years.map((y) =>
+    // 자료가 없는 해(매출·매입·건수 모두 0)는 한 줄씩 늘어놓지 않는다.
+    const yearLines = years.filter((y) =>
+      won(y.sales) || won(y.purchases) || won(y.salesCount) || won(y.purchaseCount)
+    ).map((y) =>
       y.year + ": 매출 " + won(y.sales).toLocaleString() + "원 / 매입 " + won(y.purchases).toLocaleString() +
       "원 (" + (y.salesCount || 0) + "/" + (y.purchaseCount || 0) + "건)"
     ).join("\n");
@@ -1834,40 +1882,16 @@
       ? "기장의무 " + (help.bookingDuty || "-") + " · 추계경비율 " + (help.expenseRate || "-") + " · 귀속 " + (help.year || "-")
       : "";
     const workersText = liveEmployees
-      ? "청년 " + (liveYouth || 0) + "명 / 그 외 " + Math.max(liveEmployees - (liveYouth || 0), 0) + "명"
+      ? sheetWorkers(liveYouth, liveEmployees - (liveYouth || 0))
       : "미확인";
-    const statusText = (d.summary ? "조회 " + d.summary.ok + "/" + d.summary.total + " 성공" : "조회 기록 없음") +
-      (failed.length ? " · 실패 " + failed.map((x) => x.label + (x.errorCode ? "(" + x.errorCode + ")" : "")).join(", ") : "");
+    // 조회상태는 한눈에 보이는 요약만 — 실패한 API 이름을 줄줄이 적지 않는다.
+    const statusText = !d.summary
+      ? "조회 기록 없음"
+      : (won(d.summary.ok) === won(d.summary.total) ? "정상 조회" : "조회 " + d.summary.ok + "/" + d.summary.total + " 성공") +
+        (failed.length ? " · 실패 " + failed.length + "건" : "");
 
     // 사업자 상태(계속/휴업/폐업) — 폐업 사업장도 경정청구 대상이라 시트에 따로 남긴다.
     const bizState = bizStateOf(data);
-
-    let detailJson = "";
-    try {
-      detailJson = JSON.stringify({
-        years: years,
-        cash: cash,
-        taxDocs: docs,
-        taxPaidTotal: won(d.taxPaidTotal),
-        help: help || null,
-        payroll: d.payroll || null,
-        estimation: {
-          min: minMan, max: maxMan, lines: est.lines || [],
-          salesTotal: won(est.salesTotal), purchaseTotal: won(est.purchaseTotal), basis: est.basis || null
-        },
-        summary: d.summary || null,
-        biz: {
-          status: bizState.status, closed: bizState.closed, closedDate: bizState.closedDate,
-          statusDetail: bizState.detail, openDate: bizState.openDate, note: bizState.note,
-          bizNo: bizState.bizNo, source: data.bizSource || null
-        },
-        diagnostics: diags.map((x) => ({
-          key: x.key, label: x.label, year: x.year || null, ok: x.ok, status: x.status || null,
-          errorCode: x.errorCode ?? null, message: x.message || null, skipped: Boolean(x.skipped), empty: Boolean(x.empty)
-        })),
-        notes: d.notes || []
-      });
-    } catch (_) { detailJson = ""; }
 
     return {
       est_range: estText,
@@ -1884,9 +1908,9 @@
       years_detail: yearLines,
       help_detail: helpText,
       workers_detail: workersText,
-      status_detail: statusText +
-        (bizState.status ? " · 사업자상태 " + bizState.status + (bizState.closedDate ? "(" + bizState.closedDate + ")" : "") : " · 사업자상태 미확인"),
-      detail_json: detailJson,
+      status_detail: statusText,
+      // 상세 원본 JSON은 시트에 남기지 않는다(사업자상태는 Z~AB열, 나머지는 위 요약 열로 충분).
+      detail_json: "",
       // 시트 전용 열 (사업자상태 / 폐업일자 / 사업자상태 원문)
       biz_status: bizState.sheetStatus,
       biz_closed: bizState.closed ? "Y" : (bizState.status ? "N" : ""),
@@ -1956,7 +1980,6 @@
         bizName: allBiz.map(b => b.bizName).filter(Boolean).join(", ") || bizName,
         bizNo: allBiz.map(b => b.bizNo).filter(Boolean).join(", ") || (inputNo || ""),
         addr: allBiz.map(b => b.addr).filter(Boolean).join(" / ") || addr,
-        detail: (allBiz.length ? "보유사업장 " + allBiz.length + "곳" : "홈택스 사업장 목록 0곳(입력번호 사용)") + " / " + bizType,
         fields: fields
       });
     }
