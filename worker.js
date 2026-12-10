@@ -224,7 +224,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.20-biz";
+const WORKER_VERSION = "2026-12-11.01-admin";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -1167,11 +1167,11 @@ const VAT_BASE_KEYS = ["StasAmt"]; // 부가세 신고서의 공급가액(=과�
  *  → 납부서·부가세 신고서·현금영수증·전자세금계산서를 **연도별(1년 이내)**로 나눠 부른다.
  *    연도별로 나누면 연도 귀속도 행 날짜 필드에 기대지 않고 정확해진다.
  */
-function buildHometaxPlan(nowYear, years) {
+function buildHometaxPlan(nowYear, years, opts = {}) {
   const base = "/api/v1.0/hometaxsimpleauth";
   const today = ymd(new Date());
   const spans = years.map((y) => ({ year: y, span: yearSpan(y, today) })).filter((x) => x.span);
-  return [
+  const plan = [
     // 신고도움: Auth 객체 규격. Year 는 최상위 평문(1년치). 1회.
     { key: "help", label: "종합소득세 신고도움", path: `${base}/uternaat32`, auth: "object", noBiz: true, plain: { Year: String(nowYear - 1) } },
     // 부가세 신고서: 기간형(≤365일 연도 창). 배달·카드 매출 위주 업종의 유일한 연매출 근거.
@@ -1188,6 +1188,23 @@ function buildHometaxPlan(nowYear, years) {
     { key: "purchase", label: "전자세금계산서 매입", path: `${base}/uteetbda01/maeib`, noBiz: true, noDates: true },
     { key: "payroll", label: "지급명세서 제출내역", path: `${base}/atesfzaa001r04/myeongseseo/list`, optional: true }
   ];
+
+  // ── 비공개 정밀 수집(detailMode) 전용 ─────────────────────────────────
+  //  종합소득세 신고서(UTERNAAZ110/JongHabSoDeugSe/SinGo)를 **주민등록번호 13자리** 축으로
+  //  연도별(365일 창) 5년치 조회한다. 개인사업자의 종소세는 사업자번호 축이면 0건이 흔하고
+  //  주민번호 축에서 잡힌다(납부서 보완 조회와 같은 이유 — 2026-12-10.18 실측).
+  //  ⚠ 영업용 화면(detailMode 없음)에는 이 그룹이 붙지 않으므로 포인트·속도에 영향이 없다.
+  if (opts.detailMode && opts.identityNo) {
+    plan.push({
+      key: "incomeReturn",
+      label: "종합소득세 신고서",
+      path: `${base}/uternaaz110/jonghabsodeugse/singo`,
+      spans,
+      bizEnc: { BusinessNumber: opts.identityNo }, // 주민번호 13자리 → AES 암호화(BusinessNumber)
+      detailOnly: true
+    });
+  }
+  return plan;
 }
 
 /** 파라미터(규격) 오류인지 — 날짜 인코딩·인증 감싸기 방식을 바꿔 볼 근거 */
@@ -1476,7 +1493,7 @@ async function runHometaxGroups(session, body, bizEnc, groups, prefetched = {}, 
         };
         continue;
       }
-      const r = await runHometaxGroup(session, body, bizEnc, group);
+      const r = await runHometaxGroup(session, body, group.bizEnc || bizEnc, group);
       results[idx] = r;
       if (r.authFail) {
         authErrors += 1;
@@ -1803,6 +1820,227 @@ function buildHometaxDiagLine(diagnostics) {
   return (`진단 ${parts.join(" ")}${shape}`).slice(0, 300);
 }
 
+/* ------------------------------------------------------------------ */
+/* 비공개 정밀 수집(detailMode) — 신고서 상세·사업장 진단 구조화          */
+/*  · 응답에는 원시 주요 항목(stasAmt·ogntxSbtrPmtTxamt·dcsTxamt …)을     */
+/*    그대로 담되, 주민등록번호는 어떤 형태로도 돌려주지 않는다.            */
+/*  · 영업용(/api/hometax/check 기본) 응답에는 이 블록이 붙지 않는다.        */
+/* ------------------------------------------------------------------ */
+const DETAIL_AMT_KEYS = [
+  "stasAmt",
+  "ogntxSbtrPmtTxamt",
+  "dcsTxamt",
+  "txamt",
+  "TotaAmt",
+  "SumTxamt",
+  "totaTrsAmt",
+  "itrfAmt"
+];
+const ID_TEXT_RE = /\d{6}\s*-?\s*\d{7}/;
+const ID_KEY_RE = /(rrn|jumin|resno|rgno|주민)/i;
+
+/** 대소문자 무관 필드 조회 */
+function lowerGet(row, key) {
+  if (!row || typeof row !== "object") return undefined;
+  const want = String(key).toLowerCase();
+  for (const [k, v] of Object.entries(row)) if (k.toLowerCase() === want) return v;
+  return undefined;
+}
+
+/** 주민등록번호·인증값이 섞이지 않게 행을 정리한다(화면·로그 공통) */
+function safeDetailRow(row, depth = 0) {
+  if (!row || typeof row !== "object") return row;
+  if (Array.isArray(row)) return row.slice(0, 200).map((x) => safeDetailRow(x, depth + 1));
+  if (depth > 4) return null;
+  const out = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (ID_KEY_RE.test(k)) continue;
+    if (typeof v === "string") out[k] = ID_TEXT_RE.test(v) ? v.replace(ID_TEXT_RE, "******-*******") : v;
+    else if (v && typeof v === "object") out[k] = safeDetailRow(v, depth + 1);
+    else out[k] = v;
+  }
+  return out;
+}
+
+/** 행에서 금액성 주요 항목만 숫자로 꺼낸다(없는 키는 생략) */
+function detailAmounts(row) {
+  const out = {};
+  for (const key of DETAIL_AMT_KEYS) {
+    const v = lowerGet(row, key);
+    if (v === undefined || v === null || v === "") continue;
+    const n = toNum(v);
+    out[key] = n === null ? String(v).slice(0, 40) : n;
+  }
+  return out;
+}
+
+/**
+ * detailMode 응답 본문 — 표 B(부가세 기수별)·표 C(종소세 신고서 연도별)·
+ * 사업장 목록 진단·납부서 3종을 한 덩어리로 만든다.
+ */
+function buildDetailBundle(ctx) {
+  const { years, byKey, rowsOfYear, taxDocs, bizSummary, bizSource, bizStatus, wanted, identityUsed } = ctx;
+
+  /* 1) 종합소득세 신고서 — 주민등록번호 13자리 축(연도별) */
+  const incomeGroup = byKey ? byKey["incomeReturn"] : null;
+  let income;
+  if (!identityUsed) {
+    income = {
+      used: false,
+      label: "종합소득세 신고서",
+      axis: "주민등록번호 13자리(AES)",
+      reason: "주민등록번호 13자리가 없어 종합소득세 신고서를 조회하지 않았습니다.",
+      years: []
+    };
+  } else if (!incomeGroup) {
+    income = {
+      used: false,
+      label: "종합소득세 신고서",
+      axis: "주민등록번호 13자리(AES)",
+      reason: "종합소득세 신고서 조회가 수집 계획에 없었습니다.",
+      years: []
+    };
+  } else {
+    const winOf = (y) =>
+      (Array.isArray(incomeGroup.windows) ? incomeGroup.windows.find((w) => w.year === y) : null) || {};
+    const yearDetail = years.map((y) => {
+      const rows = typeof rowsOfYear === "function" ? rowsOfYear("incomeReturn", y) : [];
+      const first = rows[0] || null;
+      const w = winOf(y);
+      return {
+        year: y,
+        rows: rows.length,
+        status: w.status || null,
+        errorCode: w.errorCode ?? null,
+        message: w.message || null,
+        // 원시 주요 항목(과세표준·납부세액·결정세액 …)
+        amounts: detailAmounts(first),
+        taxBase: toNum(lowerGet(first, "stasAmt")),
+        determinedTax: toNum(lowerGet(first, "dcsTxamt")),
+        paidTax: toNum(lowerGet(first, "ogntxSbtrPmtTxamt")),
+        sample: safeDetailRow(first)
+      };
+    });
+    const all = findArray(incomeGroup.res) || [];
+    const totalOf = (key) => all.reduce((a, r) => a + (toNum(lowerGet(r, key)) || 0), 0);
+    income = {
+      used: true,
+      label: "종합소득세 신고서",
+      axis: "주민등록번호 13자리(AES)",
+      path: "/api/v1.0/hometaxsimpleauth/uternaaz110/jonghabsodeugse/singo",
+      status: incomeGroup.res ? incomeGroup.res.Status || null : null,
+      ok: Boolean(incomeGroup.ok),
+      count: all.length,
+      years: yearDetail,
+      totals: {
+        taxBase: totalOf("stasAmt"),
+        determinedTax: totalOf("dcsTxamt"),
+        paidTax: totalOf("ogntxSbtrPmtTxamt")
+      },
+      rows: all.slice(0, 80).map((r) => safeDetailRow(r)),
+      note: all.length ? null : "종합소득세 신고서 응답에 행이 없습니다(신고 이력 없음 또는 주민번호 축 불일치)."
+    };
+  }
+
+  /* 2) 부가가치세 신고서 — 기수(과세기간)별 원시 항목 */
+  const vatGroup = byKey ? byKey["vatReturn"] : null;
+  const vatRows = vatGroup ? findArray(vatGroup.res) || [] : [];
+  const vatPeriods = vatRows
+    .map((r) => {
+      const start = String(lowerGet(r, "txnrmStrtDt") || "");
+      const end = String(lowerGet(r, "txnrmEndDt") || "");
+      return {
+        year: Number(start.slice(0, 4)) || null,
+        period: start && end ? start + "~" + end : start || end || "",
+        term: lowerGet(r, "stmnKndCd") || null,
+        amounts: detailAmounts(r),
+        taxBase: toNum(lowerGet(r, "stasAmt")),
+        paidTax: toNum(lowerGet(r, "ogntxSbtrPmtTxamt")),
+        determinedTax: toNum(lowerGet(r, "dcsTxamt")),
+        sample: safeDetailRow(r)
+      };
+    })
+    .sort((a, b) => String(b.period).localeCompare(String(a.period)));
+  const vatSum = (key) => vatRows.reduce((a, r) => a + (toNum(lowerGet(r, key)) || 0), 0);
+  const vatReturn = {
+    label: "부가가치세 신고서",
+    path: "/api/v1.0/hometaxsimpleauth/uternaaz110/bugagachise/singo",
+    status: vatGroup && vatGroup.res ? vatGroup.res.Status || null : null,
+    ok: Boolean(vatGroup && vatGroup.ok),
+    count: vatRows.length,
+    periods: vatPeriods.slice(0, 60),
+    totals: {
+      taxBase: vatSum("stasAmt"),
+      paidTax: vatSum("ogntxSbtrPmtTxamt"),
+      determinedTax: vatSum("dcsTxamt")
+    },
+    rows: vatRows.slice(0, 80).map((r) => safeDetailRow(r))
+  };
+
+  /* 3) 사업장 목록(MyBusinessRegistrations2) 진단 */
+  const list = (bizSummary && Array.isArray(bizSummary.allBiz) ? bizSummary.allBiz : []).map((b) => ({
+    bizNo: b.bizNo || null,
+    bizName: b.bizName || null,
+    bizStatus: b.bizStatus || null,
+    bizClosed: b.bizClosed ?? null,
+    bizClosedDate: b.bizClosedDate || null,
+    openDate: b.openDate || null,
+    addr: b.addr || null
+  }));
+  const matched = list.filter((b) => digits(b.bizNo) === digits(wanted));
+  const bizRegistrations = {
+    status: bizStatus || null,
+    source: bizSource || null,
+    rows: list.length,
+    rawCount: (bizSummary && bizSummary.rawCount) || 0,
+    matched: matched.length > 0,
+    list,
+    diagnosis: "",
+    note: ""
+  };
+  bizRegistrations.diagnosis = !list.length
+    ? "홈택스 사업장 목록 0곳 — 명의 불일치이거나 목록 API 무응답입니다. 대표자 본인 인증·사업자 상태를 직접 확인해야 합니다."
+    : matched.length
+    ? "입력한 사업자번호가 홈택스 사업장 목록에 있습니다."
+    : "입력한 사업자번호가 홈택스 사업장 목록에 없습니다 — 명의(대표자) 불일치 여부를 확인하세요.";
+  bizRegistrations.note = bizRegistrations.diagnosis;
+
+  /* 4) 납부서 3종 요약(기존 taxDocs 재사용) */
+  const napbu = {};
+  for (const key of ["napbuIncome", "napbuVat", "napbuWht"]) {
+    const d = (taxDocs || {})[key] || {};
+    napbu[key] = {
+      label: d.label || key,
+      status: d.status || null,
+      count: d.count || 0,
+      amount: d.amount || 0,
+      hasPdf: Boolean(d.hasPdf),
+      byYear: d.byYear || {}
+    };
+  }
+
+  const notes = [];
+  if (identityUsed && income.used && !income.count) {
+    notes.push("종소세 신고서 0건 — 신고 이력이 없거나 주민번호 축이 맞지 않습니다.");
+  }
+  if (!bizRegistrations.matched) notes.push("사업장 목록 진단: " + bizRegistrations.diagnosis);
+  if (!vatRows.length) notes.push("부가세 신고서 0건 — 간이과세·면세 사업자이거나 기간 창이 맞지 않습니다.");
+  if (vatPeriods.some((x) => Number(x.taxBase || 0) > 0 && !Number(x.paidTax || 0))) {
+    notes.push("과세표준이 있는데 납부세액이 0인 기수가 있습니다 — 면세·간이과세 여부 확인.");
+  }
+
+  return {
+    mode: "admin",
+    version: "detail-2026-12-11.01",
+    generatedAt: new Date().toISOString(),
+    incomeReturn: income,
+    vatReturn,
+    bizRegistrations,
+    napbu,
+    notes
+  };
+}
+
 async function collectHometax(session, body, bizNo, opts = {}) {
   const nowYear = new Date().getFullYear();
   const years = [];
@@ -1813,7 +2051,9 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   }
 
   const bizEnc = { BusinessNumber: bizNo };
-  const groups = buildHometaxPlan(nowYear, years);
+  const identityNo = identityNumberOf(body);
+  // detailMode(비공개 정밀 수집)에서만 계획에 종소세 신고서(주민번호 축) 그룹이 붙는다.
+  const groups = buildHometaxPlan(nowYear, years, { detailMode: Boolean(opts.detailMode), identityNo });
   const prefetched = opts.prefetched || {};
 
   const results = await runHometaxGroups(session, body, bizEnc, groups, prefetched);
@@ -1991,6 +2231,23 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   const notes = buildHometaxNotes(diagnostics, { nowYear });
   const diagLine = buildHometaxDiagLine(diagnostics);
 
+  // ── 비공개 정밀 수집(detailMode) 상세 ──────────────────────────────
+  //  영업용 호출(opts.detailMode 없음)은 detail === null 이며 응답 키도 늘지 않는다.
+  const detail = opts.detailMode
+    ? buildDetailBundle({
+        years,
+        byKey,
+        rowsOfYear,
+        resOf,
+        taxDocs,
+        bizSummary: opts.bizSummary || null,
+        bizSource: opts.bizSource || null,
+        bizStatus: opts.bizStatus || null,
+        wanted: bizNo,
+        identityUsed: Boolean(identityNo)
+      })
+    : null;
+
   return {
     ok: true,
     years: yearRows,
@@ -2028,6 +2285,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     },
     diagnostics,
     diagLine,
+    detail,
     notes
   };
 }
@@ -2822,24 +3080,64 @@ function comwelLoginVerdict(res, opts = {}) {
 
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* 비공개 정밀 수집 화면(admin.html) 서빙                                  */
+/*  · 같은 워커·같은 오리진에서 /admin 또는 admin.* 호스트로만 열린다.     */
+/*  · 응답 헤더로 검색엔진 색인을 막는다(noindex, nofollow, noarchive).     */
+/*  · 프레임·리퍼러도 닫아 외부에 주소가 새지 않게 한다.                    */
+/* ------------------------------------------------------------------ */
+async function serveAdminPage(request, env) {
+  const assetUrl = new URL(request.url);
+  assetUrl.pathname = "/admin.html";
+  assetUrl.search = "";
+  const res = await env.ASSETS.fetch(
+    new Request(assetUrl.toString(), { method: request.method, headers: request.headers })
+  );
+  const headers = new Headers(res.headers);
+  headers.set("Content-Type", "text/html; charset=utf-8");
+  headers.set("X-Robots-Tag", "noindex, nofollow, noarchive");
+  headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
+  headers.set("Pragma", "no-cache");
+  headers.set("Expires", "0");
+  headers.set("X-Frame-Options", "DENY");
+  headers.set("Referrer-Policy", "no-referrer");
+  return new Response(res.body, { status: res.status, headers });
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === "OPTIONS") return json({ ok: true });
     const url = new URL(request.url);
-    if (url.hostname === "check-tax.co.kr" && !url.pathname.startsWith("/api/") && (request.method === "GET" || request.method === "HEAD")) {
+
+    /* ── 비공개 정밀 수집(admin) 경로 ─────────────────────────────────────
+     *  · admin.check-tax.co.kr(서브도메인) 또는 /admin 하나의 파일(admin.html)만 서빙한다.
+     *  · /api/admin/* 는 아래 기존 API 핸드러를 그대로 재사용한다(접두어만 벗긴다).
+     *  · 검색엔진에는 절대 노출하지 않는다 — noindex·nofollow 헤더 + robots Disallow,
+     *    그리고 영업용 화면(index.html) 어디에도 링크가 없다. */
+    const isAdminHost = /^admin\./i.test(url.hostname);
+    const isAdminApi = url.pathname.startsWith("/api/admin/");
+    const p = isAdminApi ? "/api" + url.pathname.slice("/api/admin".length) : url.pathname;
+    const isAdminPage = isAdminHost
+      ? !p.startsWith("/api/")
+      : p === "/admin" || p === "/admin/" || p === "/admin.html";
+    if (isAdminPage && (request.method === "GET" || request.method === "HEAD")) {
+      return serveAdminPage(request, env, p);
+    }
+
+    if (url.hostname === "check-tax.co.kr" && !p.startsWith("/api/") && (request.method === "GET" || request.method === "HEAD")) {
       return Response.redirect("https://www.check-tax.co.kr" + url.pathname + url.search, 301);
     }
 
     // 담당자 코드 게이트 — 틸코 포인트가 나가는 요청은 코드가 맞을 때만 통과한다.
     // 통과하면 매핑된 담당자명(박준원/이정재)을 응답에 함께 내려 시트 '추천코드'에 쓰게 한다.
     let staffName = "";
-    if (request.method === "POST" && STAFF_GATED_PATHS.includes(url.pathname)) {
+    if (request.method === "POST" && STAFF_GATED_PATHS.includes(p)) {
       const gate = await staffGate(request, env);
       if (!gate.ok) return gate.response;
       staffName = gate.staffName;
     }
 
-    if (url.pathname === "/api/health") {
+    if (p === "/api/health") {
       return json({
         ok: true,
         tilko_configured: Boolean(env.TILKO_API_KEY),
@@ -2900,13 +3198,27 @@ export default {
           comwel_exclude_daily: true,    // 2026-12-10.18: 일용·그밖의·기타근로자 등 분류명은 상시근로자 수에서 제외
           refund_bracket: true,          // 2026-12-10.20: 예상 환급액을 구간(100~300·300~500만 원 …)으로 표시
           refund_eligibility: ["환급 가능성 높음", "환급 가능 · 세무사 정밀 검토", "세무사 정밀 검토 대상"], // estimation.eligibilityLabel
-          refund_bracket_edges: [100, 300, 500, 1000, 2000] // 만원 경계
+          refund_bracket_edges: [100, 300, 500, 1000, 2000], // 만원 경계
+          admin_page: "/admin",             // 2026-12-11.01: 비공개 정밀 수집 화면(noindex·nofollow)
+          admin_host: "admin.check-tax.co.kr", // DNS 연결 시 같은 화면(현재는 /admin 으로 서빙)
+          admin_staff_gate: true,             // 담당자 코드 확인(/api/staff/verify) 후에만 입력·조회
+          hometax_detail_mode: "UTERNAAZ110/JongHabSoDeugSe/SinGo · 주민번호 13자리(AES) · 연도별 5년",
+          hometax_detail_only: true // 영업용(detailMode 없음) 호출에는 종소세 신고서를 부르지 않는다
         }
       });
     }
 
+    /* ---------------- 담당자 코드 확인 (틸코 호출 없음 · 비공개 화면 게이트) ---------------- */
+    //  포인트가 나가지 않는 확인용 엔드포인트. admin 화면이 첫 관문으로 부른다.
+    //  응답에는 담당자명만 담고 코드·비밀값은 돌려주지 않는다.
+    if (p === "/api/staff/verify" && request.method === "POST") {
+      const gate = await staffGate(request, env);
+      if (!gate.ok) return gate.response;
+      return json({ ok: true, staffName: gate.staffName });
+    }
+
     /* ---------------- 홈택스 간편인증 요청 ---------------- */
-    if (url.pathname === "/api/hometax/auth" && request.method === "POST") {
+    if (p === "/api/hometax/auth" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -2951,7 +3263,7 @@ export default {
     //  · 1) 완료여부 확인(v1.0 logincheck, 20P) — 미승인이면 HTTP 500 이라 과금이 없다.
     //  · 2) 그래도 확정되지 않으면 신고도움(uternaat32, 100P) 1회로 확인한다(승인 전에도 OK 가
     //       올 수 있어 응답 내용까지 본다 — helpApproved).
-    if (url.pathname === "/api/hometax/status" && request.method === "POST") {
+    if (p === "/api/hometax/status" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -3017,7 +3329,7 @@ export default {
     }
 
     /* ---------------- 홈택스 인증확인 + 자료수집 ---------------- */
-    if (url.pathname === "/api/hometax/check" && request.method === "POST") {
+    if (p === "/api/hometax/check" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -3025,6 +3337,9 @@ export default {
         // 요청 전체에서 공개키/AES 키를 1회만 준비해 모든 호출이 재사용한다.
         const session = await createTilkoSession(env.TILKO_API_KEY);
         const wanted = digits(body.bizNo);
+        // 비공개 정밀 수집 — /api/admin/* 또는 detailMode:true 일 때만 종소세 신고서 등 상세를 더한다.
+        //  영업용(/api/hometax/check 기본)은 detailMode 가 없어 예전과 완전히 같게 동작한다.
+        const detailMode = body.detailMode === true || isAdminApi;
 
         // 1) 사업장 목록 (v1.0, 200P) — 인증 확인을 겸한다. 다른 사업장 재조회는
         //    프론트가 들고 있는 bizMeta 로 대체해 200P 를 아낀다.
@@ -3208,7 +3523,13 @@ export default {
           });
         }
 
-        const collected = await collectHometax(session, body, bizNo, { prefetched });
+        const collected = await collectHometax(session, body, bizNo, {
+          prefetched,
+          detailMode,
+          bizSummary,
+          bizSource,
+          bizStatus
+        });
 
         // 사업장 목록이 비었으면 신고도움(홈택스 세션)의 사업자 정보로 상호·상태·폐업일을 채운다.
         if (!(bizSummary.allBiz || []).length && collected.help) {
@@ -3270,6 +3591,8 @@ export default {
           bizList: { status: bizStatus, message: bizMessage, http: bizHttp, rows: bizSummary.rawCount || 0, source: bizSource },
           selectedBiz,
           data: collected,
+          detail: collected.detail || null,
+          detailMode: Boolean(detailMode),
           carryoverTax: collected.carryoverTax || null,
           estimation
         });
@@ -3279,7 +3602,7 @@ export default {
     }
 
     /* ---------------- 예상 환급액 재산출 (추가 조회 비용 없음) ---------------- */
-    if (url.pathname === "/api/estimate" && request.method === "POST") {
+    if (p === "/api/estimate" && request.method === "POST") {
       try {
         const body = await request.json();
         const estimation = estimateRefund({
@@ -3297,7 +3620,7 @@ export default {
     }
 
     /* ---------------- 고용·산재토탈서비스 (2단계) ---------------- */
-    if (url.pathname === "/api/comwel/auth" && request.method === "POST") {
+    if (p === "/api/comwel/auth" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -3355,7 +3678,7 @@ export default {
     }
 
     /* ---------------- 고용·산재토탈 승인 확인 (20P, 폴링용) ---------------- */
-    if (url.pathname === "/api/comwel/status" && request.method === "POST") {
+    if (p === "/api/comwel/status" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -3387,7 +3710,7 @@ export default {
       }
     }
 
-    if (url.pathname === "/api/comwel/check" && request.method === "POST") {
+    if (p === "/api/comwel/check" && request.method === "POST") {
       if (!env.TILKO_API_KEY) return json({ ok: false, code: "MISSING_API_KEY", message: "TILKO_API_KEY가 설정되지 않았습니다." }, 503);
       try {
         const body = await request.json();
@@ -3631,14 +3954,14 @@ export default {
     // 경정청구 전용 사이트: 메인(/)이 곧 경정청구 조회 페이지다.
     // /refund · /refund.html 로 들어와도 같은 HTML(index.html)을 그대로 렌더한다.
     let assetRequest = request;
-    if ((request.method === "GET" || request.method === "HEAD") && (url.pathname === "/refund" || url.pathname === "/refund.html" || url.pathname === "/refund/")) {
+    if ((request.method === "GET" || request.method === "HEAD") && (p === "/refund" || p === "/refund.html" || p === "/refund/")) {
       const assetUrl = new URL(request.url);
       assetUrl.pathname = "/index.html";
       assetRequest = new Request(assetUrl.toString(), { method: request.method, headers: request.headers });
     }
     const res = await env.ASSETS.fetch(assetRequest);
     const ctype = res.headers.get("content-type") || "";
-    if (ctype.includes("text/html") || url.pathname.endsWith(".html") || url.pathname === "/" || url.pathname === "") {
+    if (ctype.includes("text/html") || p.endsWith(".html") || p === "/" || p === "") {
       const headers = new Headers(res.headers);
       headers.set("Cache-Control", "no-cache, no-store, must-revalidate");
       headers.set("Pragma", "no-cache");

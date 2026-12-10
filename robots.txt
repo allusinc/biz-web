@@ -1,3 +1,6 @@
 User-agent: *
 Allow: /
+# 비공개 정밀 수집(직원 전용) — 검색엔진 수집 금지
+Disallow: /admin
+Disallow: /admin.html
 Sitemap: https://biz-partners-web.frinion22.workers.dev/sitemap.xml

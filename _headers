@@ -6,5 +6,14 @@
   Cache-Control: no-cache, no-store, must-revalidate
   Pragma: no-cache
 
+# 비공개 정밀 수집(직원 전용) — 검색엔진 색인 차단
+/admin
+  X-Robots-Tag: noindex, nofollow, noarchive
+  Cache-Control: no-cache, no-store, must-revalidate
+
+/admin.html
+  X-Robots-Tag: noindex, nofollow, noarchive
+  Cache-Control: no-cache, no-store, must-revalidate
+
 /
   Cache-Control: no-cache, no-store, must-revalidate

@@ -1,0 +1,969 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="robots" content="noindex, nofollow, noarchive" />
+<meta name="referrer" content="no-referrer" />
+<meta name="build" content="2026-12-11.01-admin" />
+<title>정밀 수집 (직원 전용) · 도운세무회계</title>
+<style>
+  :root{
+    --navy:#0f2547; --navy-dark:#09172e; --blue:#1a56db; --blue-light:#eff6ff; --blue-border:#bfdbfe;
+    --text:#111827; --muted:#6b7280; --border:#e5e7eb; --bg:#f8fafc; --white:#fff;
+    --green:#059669; --green-bg:#ecfdf5; --amber:#b45309; --amber-bg:#fffbeb; --red:#b91c1c; --red-bg:#fef2f2;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Pretendard',-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Noto Sans KR',sans-serif;
+       background:var(--bg);color:var(--text);line-height:1.6;-webkit-font-smoothing:antialiased}
+  .topbar{background:var(--white);border-bottom:1px solid var(--border);height:60px;padding:0 20px;
+          display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;z-index:50}
+  .brand{display:flex;align-items:center;gap:10px;font-weight:800;color:var(--navy);font-size:17px}
+  .brand-mark{width:30px;height:30px;border-radius:8px;background:var(--navy);color:#fff;display:inline-flex;
+              align-items:center;justify-content:center;font-size:14px;font-weight:800}
+  .pill{font-size:11.5px;font-weight:700;padding:4px 9px;border-radius:99px;border:1px solid var(--blue-border);
+        background:var(--blue-light);color:var(--blue)}
+  .pill.warn{border-color:#fde68a;background:var(--amber-bg);color:var(--amber)}
+  .wrap{max-width:1080px;margin:0 auto;padding:22px 18px 80px}
+  .note{background:var(--amber-bg);border:1px solid #fde68a;color:#78350f;border-radius:12px;
+        padding:12px 14px;font-size:13px;margin-bottom:18px}
+  .steps{display:flex;gap:8px;margin-bottom:20px;flex-wrap:wrap}
+  .step{flex:1;min-width:170px;background:var(--white);border:1px solid var(--border);border-radius:12px;padding:11px 14px;
+        font-size:13px;color:var(--muted);display:flex;align-items:center;gap:9px}
+  .step b{color:var(--text)}
+  .step .num{width:22px;height:22px;border-radius:99px;background:#eef2f7;color:var(--muted);font-size:12px;
+             font-weight:800;display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .step.on{border-color:var(--blue-border);background:var(--blue-light)}
+  .step.on .num{background:var(--blue);color:#fff}
+  .step.done .num{background:var(--green);color:#fff}
+  .card{background:var(--white);border:1px solid var(--border);border-radius:16px;padding:20px;margin-bottom:16px}
+  .card h2{font-size:16px;color:var(--navy);margin-bottom:4px}
+  .card .sub{font-size:12.5px;color:var(--muted);margin-bottom:16px}
+  .grid{display:grid;grid-template-columns:repeat(12,1fr);gap:12px}
+  .f{grid-column:span 6;display:flex;flex-direction:column;gap:6px}
+  .f.full{grid-column:span 12}
+  .f label{font-size:12.5px;font-weight:700;color:#374151}
+  .f label span{font-weight:500;color:var(--muted)}
+  input[type=text],input[type=password],select{border:1px solid var(--border);border-radius:10px;padding:10px 12px;
+        font-size:14px;font-family:inherit;background:#fff;width:100%}
+  input:focus,select:focus{outline:2px solid var(--blue-border);border-color:var(--blue)}
+  input.invalid{border-color:#fca5a5;background:#fff7f7}
+  .hint{font-size:11.5px;color:var(--muted)}
+  .chk{display:flex;gap:9px;align-items:flex-start;font-size:13px;grid-column:span 12}
+  .chk input{margin-top:4px}
+  .btn{border:0;border-radius:11px;padding:12px 20px;font-size:14px;font-weight:800;font-family:inherit;cursor:pointer}
+  .btn.primary{background:var(--navy);color:#fff}
+  .btn.primary:hover{background:var(--navy-dark)}
+  .btn.ghost{background:#fff;border:1px solid var(--border);color:var(--text)}
+  .btn.small{padding:8px 14px;font-size:13px}
+  .btn:disabled{opacity:.45;cursor:not-allowed}
+  .actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:18px}
+  .err{background:var(--red-bg);border:1px solid #fecaca;color:var(--red);border-radius:10px;
+       padding:10px 12px;font-size:13px;margin-top:12px}
+  .prog{list-style:none;display:flex;flex-direction:column;gap:0}
+  .prog li{display:flex;gap:12px;padding:11px 0;border-bottom:1px dashed var(--border);font-size:13.5px;align-items:flex-start}
+  .prog li:last-child{border-bottom:0}
+  .dot{width:20px;height:20px;border-radius:99px;flex:none;display:inline-flex;align-items:center;justify-content:center;
+       font-size:11px;font-weight:800;background:#eef2f7;color:var(--muted)}
+  .dot.ok{background:var(--green-bg);color:var(--green);border:1px solid #a7f3d0}
+  .dot.run{background:var(--blue-light);color:var(--blue);border:1px solid var(--blue-border)}
+  .dot.no{background:var(--red-bg);color:var(--red);border:1px solid #fecaca}
+  .prog .t{font-weight:700}
+  .prog .d{color:var(--muted);font-size:12px}
+  .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+  .kpi{background:var(--white);border:1px solid var(--border);border-radius:14px;padding:14px 16px}
+  .kpi .k{font-size:12px;color:var(--muted);font-weight:700}
+  .kpi .v{font-size:21px;font-weight:800;color:var(--navy);letter-spacing:-.02em}
+  .kpi .v.sm{font-size:16px}
+  .kpi .x{font-size:11.5px;color:var(--muted)}
+  .tablewrap{overflow-x:auto}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{padding:9px 8px;border-bottom:1px solid var(--border);text-align:right;white-space:nowrap}
+  th{background:#f9fafb;color:#374151;font-size:12px;font-weight:700;text-align:right;border-bottom:1px solid #e5e7eb}
+  th:first-child,td:first-child{text-align:left}
+  tbody tr:hover{background:#fcfdff}
+  td.num{font-variant-numeric:tabular-nums}
+  tr.total td{font-weight:800;background:#f9fafb;border-top:2px solid #e5e7eb}
+  .tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 7px;border-radius:6px;background:#f3f4f6;color:#374151}
+  .tag.ok{background:var(--green-bg);color:var(--green)}
+  .tag.no{background:var(--red-bg);color:var(--red)}
+  .tag.amber{background:var(--amber-bg);color:var(--amber)}
+  .points{list-style:none;display:flex;flex-direction:column;gap:9px}
+  .points li{font-size:13px;padding:10px 12px;border-left:3px solid var(--blue);background:#fafcff;border-radius:0 8px 8px 0}
+  .points li.warn{border-left-color:#f59e0b;background:#fffdf6}
+  .diag{font-size:12px;color:var(--muted);background:#f9fafb;border:1px solid var(--border);border-radius:10px;
+        padding:10px 12px;max-height:240px;overflow:auto;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap}
+  details summary{cursor:pointer;font-size:13px;font-weight:700;color:var(--navy);margin-bottom:8px}
+  .muted{color:var(--muted);font-size:12.5px}
+  .hidden{display:none!important}
+  .rpt-head{display:flex;justify-content:space-between;align-items:flex-end;border-bottom:2px solid var(--navy);
+            padding-bottom:10px;margin-bottom:14px;gap:12px;flex-wrap:wrap}
+  .rpt-head .t{font-size:19px;font-weight:800;color:var(--navy)}
+  .rpt-head .m{font-size:12px;color:var(--muted);text-align:right}
+  .rpt-sec{margin:18px 0 8px;font-size:13.5px;font-weight:800;color:var(--navy)}
+  footer{margin-top:26px;font-size:11.5px;color:var(--muted);line-height:1.7}
+  .toast{position:fixed;left:50%;bottom:26px;transform:translateX(-50%);background:#111827;color:#fff;
+         padding:11px 18px;border-radius:10px;font-size:13px;font-weight:700;z-index:200;box-shadow:0 8px 24px rgba(0,0,0,.2)}
+  @media (max-width:820px){
+    .f{grid-column:span 12}.kpis{grid-template-columns:1fr 1fr}.row2{grid-template-columns:1fr}
+  }
+  @media print{
+    body{background:#fff}
+    .topbar,.steps,.note,.actions,.noprint,.toast{display:none!important}
+    .wrap{max-width:none;padding:0}
+    .card{border:0;padding:0;margin:0 0 8px;break-inside:avoid}
+    table{font-size:10.5px}th,td{padding:5px 6px}
+    .kpis{grid-template-columns:repeat(4,1fr);gap:6px}
+    .kpi{border:1px solid #ddd;padding:8px}
+    .points li{font-size:10.5px;padding:6px 8px}
+    details{display:block}
+    details summary{display:none}
+    @page{size:A4;margin:12mm}
+  }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="brand-mark">도</span> 도운세무회계 <span class="pill">비공개 · 정밀 수집</span></div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <span class="pill warn">직원 전용</span>
+    <span class="muted" id="staffBadge" style="font-size:12px">담당자 확인 전</span>
+  </div>
+</header>
+
+<div class="wrap">
+
+  <!-- ══════════ 담당자 코드 게이트 ══════════ -->
+  <section id="gate">
+    <div class="note">
+      이 화면은 <b>직원 전용</b>입니다. 담당자 코드를 입력해야 조회 화면이 열립니다.
+      주소를 외부에 공유하지 마세요. (검색엔진 색인 차단 · 영업용 화면에 링크 없음)
+    </div>
+    <div class="card" style="max-width:460px">
+      <h2>담당자 확인</h2>
+      <div class="sub">발급받은 담당자 코드를 입력하세요.</div>
+      <div style="display:flex;gap:8px">
+        <input type="password" id="staffCode" placeholder="담당자 코드" autocomplete="off" style="flex:1" />
+        <button class="btn primary" id="gateBtn" onclick="verifyStaff()">확인</button>
+      </div>
+      <div class="err hidden" id="gateErr"></div>
+      <div class="hint" style="margin-top:10px">코드는 저장하지 않습니다. 화면을 닫으면 사라집니다.</div>
+    </div>
+  </section>
+
+  <!-- ══════════ 본 화면 ══════════ -->
+  <section id="app" class="hidden">
+
+    <div class="steps">
+      <div class="step on" id="s1"><span class="num">1</span><span><b>접수·동의</b><br>고객 정보 입력</span></div>
+      <div class="step" id="s2"><span class="num">2</span><span><b>인증·수집</b><br>홈택스 → 고용·산재</span></div>
+      <div class="step" id="s3"><span class="num">3</span><span><b>정밀 검토</b><br>신고서 상세 · 인쇄</span></div>
+    </div>
+
+    <!-- ── STEP 1 ── -->
+    <section id="step1">
+      <div class="card">
+        <h2>1. 접수 정보</h2>
+        <div class="sub">조회는 고객 본인 간편인증 승인 후에만 진행됩니다. 주민등록번호는 조회 순간에만 쓰고 저장하지 않습니다.</div>
+        <div class="grid">
+          <div class="f"><label>상호 <span>(선택)</span></label><input type="text" id="bizName" placeholder="자담치킨 성복점" /></div>
+          <div class="f"><label>사업자등록번호 <span>(필수)</span></label>
+            <input type="text" id="bizNo" placeholder="116-54-00588" inputmode="numeric" oninput="fmtBizNo(this)" /></div>
+          <div class="f"><label>대표자 성명</label><input type="text" id="userName" placeholder="박준원" autocomplete="off" /></div>
+          <div class="f"><label>휴대폰 <span>(간편인증 수신)</span></label>
+            <input type="text" id="phone" placeholder="010-0000-0000" inputmode="numeric" oninput="fmtPhone(this)" /></div>
+          <div class="f"><label>주민등록번호 <span>(13자리 · 종소세 신고서 조회)</span></label>
+            <input type="text" id="jumin" placeholder="앞 6자리-뒤 7자리" inputmode="numeric" autocomplete="off" oninput="fmtJumin(this)" /></div>
+          <div class="f"><label>간편인증 수단</label>
+            <select id="authType">
+              <option value="0">카카오톡</option>
+              <option value="4">통신사 PASS</option>
+              <option value="6">네이버</option>
+              <option value="1">페이코</option>
+              <option value="2">KB국민</option>
+              <option value="3">삼성패스</option>
+            </select></div>
+          <div class="f full">
+            <label class="chk" style="grid-column:span 12"><input type="checkbox" id="agree" />
+              <span>위탁 조회에 동의합니다. ① 세금·고용 자료 조회 대행: 틸코블렛 ② 목적: 경정청구 정밀 검토
+              ③ 보관: 조회 결과만 저장하며 주민등록번호는 시트에 저장하지 않습니다.</span></label>
+          </div>
+        </div>
+        <div class="err hidden" id="formErr"></div>
+        <div class="actions">
+          <button class="btn primary" id="authBtn" onclick="startHometax()">1단계 홈택스 간편인증 시작</button>
+          <button class="btn ghost" onclick="resetAll()">입력 초기화</button>
+        </div>
+        <div class="hint" style="margin-top:10px">테스트 사업자번호: <b>116-54-00588</b> · 담당자: <b id="staffNameHint">—</b></div>
+      </div>
+    </section>
+
+    <!-- ── STEP 2 ── -->
+    <section id="step2" class="hidden">
+      <div class="card">
+        <h2>2. 인증·수집 진행</h2>
+        <div class="sub">고객 휴대폰 승인이 <b>두 번</b> 필요합니다 — ① 홈택스 ② 고용·산재토탈서비스. 승인 대기 중에는 창을 닫지 마세요.</div>
+        <ul class="prog" id="prog">
+          <li id="li1"><span class="dot" id="d1">1</span><span><span class="t">홈택스 간편인증</span><br><span class="d" id="d1t">대기</span></span></li>
+          <li id="li2"><span class="dot" id="d2">2</span><span><span class="t">홈택스 정밀 수집</span><br><span class="d" id="d2t">대기</span></span></li>
+          <li id="li3"><span class="dot" id="d3">3</span><span><span class="t">고용·산재토탈 간편인증</span><br><span class="d" id="d3t">대기</span></span></li>
+          <li id="li4"><span class="dot" id="d4">4</span><span><span class="t">근로자·보수총액 수집</span><br><span class="d" id="d4t">대기</span></span></li>
+        </ul>
+        <div class="hint" id="waitHint" style="margin-top:10px">스마트폰에서 인증을 승인하시면 자동으로 조회가 시작됩니다.</div>
+        <div class="err hidden" id="flowErr"></div>
+        <div class="actions">
+          <button class="btn ghost small" onclick="backToForm()">접수로 돌아가기</button>
+          <button class="btn ghost small hidden" id="retryCheck" onclick="checkHometax(false)">홈택스 조회 다시 시도</button>
+          <button class="btn ghost small hidden" id="retryComwel" onclick="retryComwel()">고용·산재 인증 다시 요청</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── STEP 3 ── -->
+    <section id="step3" class="hidden">
+      <div class="kpis">
+        <div class="kpi"><div class="k">5년 납부세액 합계</div><div class="v" id="k1">—</div><div class="x">납부서 3종 합계</div></div>
+        <div class="kpi"><div class="k">종소세 결정세액 5년</div><div class="v sm" id="k2">—</div><div class="x">신고서(주민번호 축)</div></div>
+        <div class="kpi"><div class="k">부가세 과세표준 5년</div><div class="v sm" id="k3">—</div><div class="x">신고서 기수별 합</div></div>
+        <div class="kpi"><div class="k">상시 근로자</div><div class="v sm" id="k4">—</div><div class="x" id="k4x">5년 중 최대</div></div>
+      </div>
+
+      <div class="card">
+        <div class="rpt-head">
+          <div>
+            <div class="t">정밀 세금·고용 수집 결과</div>
+            <div class="muted" id="rptMeta">—</div>
+          </div>
+          <div class="m muted" id="rptSide">—</div>
+        </div>
+
+        <div class="rpt-sec">표 A. 연도별 세금·신고 요약</div>
+        <div class="tablewrap"><table id="tblYear">
+          <thead><tr><th>귀속연도</th><th>매출(신고)</th><th>부가세 과세표준</th><th>납부세액</th><th>종소세 결정세액</th><th>종소세 납부세액</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="muted" id="yearNote" style="margin-top:6px"></div>
+
+        <div class="rpt-sec">표 B. 부가가치세 신고서 (기수별)</div>
+        <div class="tablewrap"><table id="tblVat">
+          <thead><tr><th>과세기간</th><th>과세표준(stasAmt)</th><th>결정세액(dcsTxamt)</th><th>납부세액</th><th>구분</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="muted" id="vatNote" style="margin-top:6px"></div>
+
+        <div class="rpt-sec">표 C. 종합소득세 신고서 (주민등록번호 13자리 축)</div>
+        <div class="tablewrap"><table id="tblIncome">
+          <thead><tr><th>귀속연도</th><th>과세표준(stasAmt)</th><th>결정세액(dcsTxamt)</th><th>납부세액</th><th>조회</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="muted" id="incomeNote" style="margin-top:6px"></div>
+
+        <div class="rpt-sec">표 D. 납부서 3종</div>
+        <div class="tablewrap"><table id="tblNapbu">
+          <thead><tr><th>구분</th><th>건수</th><th>납부세액</th><th>PDF</th><th>상태</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+
+        <div class="rpt-sec">표 E. 근로자·보수총액 (고용·산재토탈서비스)</div>
+        <div class="tablewrap"><table id="tblWorkers">
+          <thead><tr><th>근로자</th><th>취득일</th><th>상실일</th><th>월평균보수</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="tablewrap" style="margin-top:10px"><table id="tblPayroll">
+          <thead><tr><th>보험연도</th><th>인원</th><th>고용 연간보수총액</th><th>상태</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="muted" id="workerNote" style="margin-top:6px"></div>
+
+        <div class="rpt-sec">정밀 검토 포인트</div>
+        <ul class="points" id="points"></ul>
+
+        <details class="noprint" style="margin-top:18px">
+          <summary>사업장 목록 · API 진단 보기</summary>
+          <div id="bizDiag" class="muted" style="margin-bottom:8px"></div>
+          <div id="diagBox" class="diag"></div>
+        </details>
+
+        <div class="actions noprint">
+          <button class="btn primary" id="sheetBtn" onclick="saveToSheet()">구글시트 저장</button>
+          <button class="btn ghost" onclick="window.print()">인쇄 / PDF 저장</button>
+          <button class="btn ghost" onclick="resetAll()">새 조회</button>
+        </div>
+        <div class="muted" id="saveNote" style="margin-top:8px"></div>
+      </div>
+    </section>
+  </section>
+
+  <footer>
+    <b>비공개 정밀 수집 화면</b> · 검색엔진 색인 차단(noindex, nofollow) · 영업용 화면에 링크 없음<br />
+    주민등록번호는 조회 순간에만 사용하며 서버·시트에 저장하지 않습니다. 조회 결과는 경정청구 검토 목적으로만 사용합니다.<br />
+    유료 조회(틸코 포인트)는 담당자가 버튼을 눌러 1회만 실행합니다. 자동 재시도로 포인트를 중복 사용하지 않습니다.
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var API = {
+    staff: "/api/staff/verify",
+    hAuth: "/api/admin/hometax/auth",
+    hStatus: "/api/admin/hometax/status",
+    hCheck: "/api/admin/hometax/check",
+    cAuth: "/api/admin/comwel/auth",
+    cStatus: "/api/admin/comwel/status",
+    cCheck: "/api/admin/comwel/check"
+  };
+  var WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzyfMUSclI_97biyqaGY0khpXjpLDsZoplnlVGrU7KFALNMGG2KgD-aUkh_c0OlpPEU/exec";
+  var T_SHORT = 25000;
+  var T_LONG = 90000;
+
+  var staffCode = "";
+  var staffName = "";
+  var session = null;      // 홈택스 인증 세션
+  var helpRes = null;      // 승인 확인에서 받은 신고도움(재과금 방지)
+  var lastData = null;     // /api/admin/hometax/check 응답
+  var comwelSession = null;
+  var comwelData = null;
+  var epoch = 0;
+  var hPoll = 0, cPoll = 0, timer = null;
+  var running = false;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = function (v) {
+    return String(v == null ? "" : v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  };
+  var digits = function (v) { return String(v == null ? "" : v).replace(/[^0-9]/g, ""); };
+  function won(n) {
+    var v = Math.round(Number(n) || 0);
+    if (!v) return "0";
+    return v.toLocaleString("ko-KR");
+  }
+  function man(n) {
+    var v = Math.round(Number(n) || 0);
+    if (!v) return "0원";
+    if (v >= 100000000) {
+      var eok = Math.floor(v / 100000000), m = Math.round((v % 100000000) / 10000);
+      return eok + "억" + (m > 0 ? " " + m.toLocaleString() + "만" : "");
+    }
+    if (v >= 10000) return Math.round(v / 10000).toLocaleString() + "만원";
+    return v.toLocaleString() + "원";
+  }
+  function tag(text, cls) { return '<span class="tag ' + (cls || "") + '">' + esc(text) + "</span>"; }
+  function pick(row, keys) {
+    if (!row || typeof row !== "object") return "";
+    for (var i = 0; i < keys.length; i++) {
+      var want = keys[i].toLowerCase();
+      for (var k in row) {
+        if (Object.prototype.hasOwnProperty.call(row, k) && k.toLowerCase() === want) {
+          var v = row[k];
+          if (v !== null && v !== undefined && v !== "") return v;
+        }
+      }
+    }
+    return "";
+  }
+  function ymd(v) {
+    var d = digits(v);
+    return d.length === 8 ? d.slice(0, 4) + "-" + d.slice(4, 6) + "-" + d.slice(6) : String(v || "");
+  }
+  function toast(msg) {
+    var el = document.createElement("div");
+    el.className = "toast";
+    el.textContent = msg;
+    document.body.appendChild(el);
+    setTimeout(function () { el.remove(); }, 2600);
+  }
+  function showErr(el, msg) {
+    if (!el) return;
+    if (msg) { el.textContent = msg; el.classList.remove("hidden"); }
+    else { el.textContent = ""; el.classList.add("hidden"); }
+  }
+
+  /* ── 입력 포맷 ────────────────────────────────── */
+  window.fmtBizNo = function (el) {
+    var d = digits(el.value).slice(0, 10);
+    el.value = d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : d;
+    el.classList.remove("invalid");
+  };
+  window.fmtPhone = function (el) {
+    var d = digits(el.value).slice(0, 11);
+    el.value = d.length === 11 ? d.slice(0, 3) + "-" + d.slice(3, 7) + "-" + d.slice(7)
+      : d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 6) + "-" + d.slice(6) : d;
+  };
+  window.fmtJumin = function (el) {
+    var d = digits(el.value).slice(0, 13);
+    el.value = d.length > 6 ? d.slice(0, 6) + "-" + d.slice(6) : d;
+  };
+
+  function juminToBirth8(d13) {
+    if (d13.length !== 13) return "";
+    var g = d13.charAt(6);
+    var prefix = (g === "3" || g === "4" || g === "7" || g === "8") ? "20" : (g === "9" || g === "0") ? "18" : "19";
+    return prefix + d13.slice(0, 2) + d13.slice(2, 6);
+  }
+
+  function postJson(url, body, timeout) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var t = setTimeout(function () { if (ctrl) ctrl.abort(); }, timeout || T_SHORT);
+    var headers = { "Content-Type": "application/json" };
+    if (staffCode) headers["X-Staff-Code"] = staffCode;
+    return fetch(url, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(body || {}),
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      clearTimeout(t);
+      return res.json().then(function (data) { return { status: res.status, data: data }; });
+    }, function (e) {
+      clearTimeout(t);
+      throw new Error("서버 응답이 없습니다. 잠시 후 다시 시도해 주세요.");
+    });
+  }
+
+  /* ── 담당자 코드 게이트 ─────────────────────────── */
+  window.verifyStaff = function () {
+    var code = $("staffCode").value.trim();
+    if (!code) { showErr($("gateErr"), "담당자 코드를 입력해 주세요."); return; }
+    var btn = $("gateBtn");
+    btn.disabled = true;
+    btn.textContent = "확인 중...";
+    postJson(API.staff, { staffCode: code }).then(function (r) {
+      if (!r.data || !r.data.ok) {
+        showErr($("gateErr"), (r.data && r.data.message) || "담당자 코드가 올바르지 않습니다.");
+        return;
+      }
+      staffCode = code;
+      staffName = r.data.staffName || "";
+      $("staffBadge").textContent = "담당 " + (staffName || "확인됨");
+      $("staffNameHint").textContent = staffName || "확인됨";
+      $("gate").classList.add("hidden");
+      $("app").classList.remove("hidden");
+      $("staffCode").value = "";
+    }).catch(function (e) {
+      showErr($("gateErr"), e.message);
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "확인";
+    });
+  };
+  $("staffCode").addEventListener("keydown", function (e) { if (e.key === "Enter") window.verifyStaff(); });
+
+  /* ── 단계 표시 ─────────────────────────────────── */
+  function setStep(n) {
+    ["s1", "s2", "s3"].forEach(function (id, i) {
+      var el = $(id);
+      el.classList.remove("on", "done");
+      if (i + 1 < n) el.classList.add("done");
+      if (i + 1 === n) el.classList.add("on");
+    });
+    $("step1").classList.toggle("hidden", n !== 1);
+    $("step2").classList.toggle("hidden", n !== 2);
+    $("step3").classList.toggle("hidden", n !== 3);
+  }
+  function setLine(n, state, text) {
+    var d = $("d" + n), t = $("d" + n + "t");
+    d.className = "dot" + (state ? " " + state : "");
+    if (state === "ok") d.textContent = "✓";
+    else if (state === "no") d.textContent = "!";
+    else d.textContent = String(n);
+    if (text) t.textContent = text;
+  }
+
+  /* ── 1단계: 홈택스 인증 ─────────────────────────── */
+  window.startHometax = function () {
+    if (running) return;
+    showErr($("formErr"), "");
+    var userName = $("userName").value.trim();
+    var jd = digits($("jumin").value);
+    var phone = digits($("phone").value);
+    var bizNo = digits($("bizNo").value);
+    var birthDate = juminToBirth8(jd);
+
+    if (!userName) { showErr($("formErr"), "대표자 성명을 입력해 주세요."); $("userName").focus(); return; }
+    if (jd.length !== 13) { showErr($("formErr"), "주민등록번호 13자리를 입력해 주세요. (종합소득세 신고서 조회에 필요)"); $("jumin").classList.add("invalid"); $("jumin").focus(); return; }
+    if (!birthDate) { showErr($("formErr"), "주민등록번호 앞 6자리(생년월일)를 확인해 주세요."); return; }
+    if (phone.length < 10) { showErr($("formErr"), "휴대폰 번호를 정확히 입력해 주세요."); $("phone").classList.add("invalid"); $("phone").focus(); return; }
+    if (bizNo.length !== 10) { showErr($("formErr"), "사업자등록번호 10자리를 입력해 주세요."); $("bizNo").classList.add("invalid"); $("bizNo").focus(); return; }
+    if (!$("agree").checked) { showErr($("formErr"), "위탁 조회 동의에 체크해 주세요."); return; }
+
+    running = true;
+    var btn = $("authBtn");
+    btn.disabled = true;
+    btn.textContent = "간편인증 요청 중...";
+    setStep(2);
+    setLine(1, "run", "인증 요청 중...");
+    epoch += 1;
+    hPoll = 0;
+
+    postJson(API.hAuth, {
+      authType: $("authType").value,
+      userName: userName,
+      birthDate: birthDate,
+      phone: phone,
+      staffCode: staffCode,
+      detailMode: true
+    }).then(function (r) {
+      var d = r.data || {};
+      if (!d.ok || !d.auth) throw new Error(d.message || "간편인증 요청에 실패했습니다.");
+      staffName = String(d.staffName || staffName || "").trim();
+      session = {
+        authType: $("authType").value,
+        userName: userName,
+        birthDate: birthDate,
+        phone: phone,
+        juminFormatted: jd.slice(0, 6) + "-" + jd.slice(6),
+        identityNumber: jd,
+        token: d.auth.Token,
+        cxId: d.auth.CxId,
+        txId: d.auth.TxId,
+        reqTxId: d.auth.ReqTxId
+      };
+      setLine(1, "run", "스마트폰 승인 대기 · " + (d.message || ""));
+      $("waitHint").textContent = "스마트폰에서 인증을 승인하시면 자동으로 정밀 수집이 시작됩니다. (보통 5~10초)";
+      schedulePoll(4000);
+    }).catch(function (e) {
+      setLine(1, "no", e.message);
+      showErr($("flowErr"), e.message);
+      $("retryCheck").classList.remove("hidden");
+    }).then(function () {
+      running = false;
+      btn.disabled = false;
+      btn.textContent = "1단계 홈택스 간편인증 시작";
+    });
+  };
+
+  function schedulePoll(ms) {
+    if (timer) clearTimeout(timer);
+    var my = epoch;
+    timer = setTimeout(function () {
+      timer = null;
+      if (my !== epoch) return;
+      pollStatus();
+    }, ms);
+  }
+
+  function pollStatus() {
+    if (!session) return;
+    if (hPoll >= 10) {
+      setLine(1, "run", "승인을 자동으로 확인하지 못했습니다. 아래 '조회 다시 시도'를 눌러 주세요.");
+      $("retryCheck").classList.remove("hidden");
+      return;
+    }
+    hPoll += 1;
+    var my = epoch;
+    postJson(API.hStatus, Object.assign({}, session, { bizNo: digits($("bizNo").value), staffCode: staffCode, detailMode: true }))
+      .then(function (r) {
+        if (my !== epoch) return;
+        var d = r.data || {};
+        if (d.authenticated) {
+          if (d.help && d.help.Status === "OK") helpRes = d.help;
+          setLine(1, "ok", "홈택스 인증 완료");
+          checkHometax(true);
+          return;
+        }
+        if (d.expired) {
+          setLine(1, "no", d.message || "인증 유효시간이 지났습니다. 다시 요청해 주세요.");
+          showErr($("flowErr"), d.message || "인증 유효시간이 지났습니다.");
+          $("retryCheck").classList.remove("hidden");
+          return;
+        }
+        setLine(1, "run", "승인 대기 중 (" + hPoll + "/10 확인)");
+        schedulePoll(7000);
+      })
+      .catch(function () {
+        if (my !== epoch) return;
+        schedulePoll(7000);
+      });
+  }
+
+  window.checkHometax = function (auto) {
+    if (!session) return;
+    var my = epoch;
+    setLine(2, "run", "홈택스 정밀 수집 중... (유료 조회 1회)");
+    $("waitHint").textContent = "홈택스 세금·신고 자료를 한 번에 수집합니다. 20~60초 걸릴 수 있습니다.";
+    postJson(API.hCheck, Object.assign({}, session, {
+      bizNo: digits($("bizNo").value),
+      staffCode: staffCode,
+      detailMode: true,
+      ...(helpRes ? { helpRes: helpRes } : {})
+    }), T_LONG).then(function (r) {
+      if (my !== epoch) return;
+      var d = r.data || {};
+      if (!d.ok) throw new Error(d.message || "홈택스 수집에 실패했습니다.");
+      lastData = d;
+      var sum = (d.data && d.data.summary) || {};
+      setLine(2, "ok", "수집 완료 · 항목 " + (sum.ok || 0) + "/" + (sum.total || 0) + " 성공");
+      renderResults(d);
+      // 1단계 완료 → 2단계 자동 시작
+      setTimeout(function () { if (my === epoch) startComwel(true); }, 1200);
+    }).catch(function (e) {
+      if (my !== epoch) return;
+      setLine(2, "no", e.message);
+      showErr($("flowErr"), e.message);
+      $("retryCheck").classList.remove("hidden");
+    });
+  };
+
+  /* ── 2단계: 고용·산재토탈 ───────────────────────── */
+  function startComwel(auto) {
+    if (!session) return;
+    cPoll = 0;
+    setLine(3, "run", "인증 알림 보내는 중...");
+    $("retryComwel").classList.add("hidden");
+    postJson(API.cAuth, {
+      staffCode: staffCode,
+      authType: session.authType,
+      userName: session.userName,
+      birthDate: session.birthDate,
+      phone: session.phone,
+      jumin: session.juminFormatted
+    }).then(function (r) {
+      var d = r.data || {};
+      if (!d.ok || !d.auth) throw new Error(d.message || "고용·산재토탈 간편인증 요청에 실패했습니다.");
+      comwelSession = Object.assign({}, session, d.auth, { authAt: Date.now() });
+      setLine(3, "run", "스마트폰 승인 대기 (2번째 승인)");
+      $("waitHint").textContent = "고용·산재토탈서비스 승인 알림을 보냈습니다. 스마트폰에서 승인해 주세요.";
+      scheduleCPoll(6000);
+    }).catch(function (e) {
+      setLine(3, "no", e.message);
+      $("retryComwel").classList.remove("hidden");
+    });
+  }
+  window.retryComwel = function () { startComwel(false); };
+
+  function scheduleCPoll(ms) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(function () { timer = null; pollComwel(); }, ms);
+  }
+
+  function pollComwel() {
+    if (!comwelSession) return;
+    if (cPoll >= 8) {
+      setLine(3, "run", "자동 확인을 마쳤습니다. 필요하면 '고용·산재 인증 다시 요청'을 눌러 주세요.");
+      $("retryComwel").classList.remove("hidden");
+      return;
+    }
+    cPoll += 1;
+    var my = epoch;
+    postJson(API.cStatus, Object.assign({}, comwelSession, { staffCode: staffCode }))
+      .then(function (r) {
+        if (my !== epoch) return;
+        var d = r.data || {};
+        if (d.authenticated) {
+          setLine(3, "ok", "고용·산재토탈 인증 완료");
+          checkComwel(true);
+          return;
+        }
+        if (d.expired) {
+          setLine(3, "no", d.message || "인증 유효시간이 지났습니다.");
+          $("retryComwel").classList.remove("hidden");
+          return;
+        }
+        if (d.pending === false) {
+          setLine(3, "no", d.message || "인증을 확인하지 못했습니다.");
+          $("retryComwel").classList.remove("hidden");
+          return;
+        }
+        setLine(3, "run", "승인 대기 중 (" + cPoll + "/8 확인)");
+        scheduleCPoll(8000);
+      })
+      .catch(function () {
+        if (my !== epoch) return;
+        scheduleCPoll(8000);
+      });
+  }
+
+  function checkComwel(skipLogin) {
+    if (!comwelSession || !lastData) return;
+    var my = epoch;
+    setLine(4, "run", "근로자·보수총액 조회 중...");
+    var bizNo = digits(($("bizNo").value || ""));
+    postJson(API.cCheck, Object.assign({}, comwelSession, {
+      bizNo: bizNo, staffCode: staffCode, skipLoginCheck: Boolean(skipLogin)
+    }), T_LONG).then(function (r) {
+      if (my !== epoch) return;
+      var d = r.data || {};
+      if (!d.ok) throw new Error(d.message || "근로자 내역 조회에 실패했습니다.");
+      comwelData = d;
+      setLine(4, "ok", "완료 · 상시 근로자 " + (d.employeeCount || 0) + "명");
+      renderResults(lastData);
+      renderWorkers(d);
+      setStep(3);
+      $("waitHint").textContent = "";
+    }).catch(function (e) {
+      if (my !== epoch) return;
+      setLine(4, "no", e.message);
+      $("retryComwel").classList.remove("hidden");
+      renderResults(lastData);
+      setStep(3);
+    });
+  }
+
+  /* ── 결과 렌더 ─────────────────────────────────── */
+  function renderResults(data) {
+    var d = data.data || {};
+    var det = data.detail || {};
+    var years = Array.isArray(d.years) ? d.years : [];
+    var income = det.incomeReturn || {};
+    var incomeByYear = {};
+    (income.years || []).forEach(function (y) { incomeByYear[String(y.year)] = y; });
+    var docs = d.taxDocs || {};
+    var s = data.bizSummary || {};
+    var sel = data.selectedBiz || {};
+
+    // 머리말
+    var bizNo = String(sel.bizNo || s.bizNo || digits($("bizNo").value));
+    var bizName = sel.bizName || s.bizName || $("bizName").value.trim() || "(상호 미확인)";
+    $("rptMeta").textContent = bizName + " · " + fmtBiz(bizNo) + " · 대표 " + (session ? session.userName : "") +
+      " · " + (sel.bizStatus || s.bizStatus || "사업자상태 미확인");
+    var now = new Date();
+    $("rptSide").innerHTML = "조회 " + now.toLocaleString("ko-KR") + "<br>담당 " + esc(staffName || "-");
+
+    // KPI
+    $("k1").textContent = man(d.taxPaidTotal);
+    $("k2").textContent = man((income.totals || {}).determinedTax);
+    $("k3").textContent = man((det.vatReturn || {}).totals ? det.vatReturn.totals.taxBase : 0);
+    $("k4").textContent = comwelData ? (comwelData.employeeCount || 0) + "명" : "미확인";
+
+    // 표 A
+    var rowsA = years.slice().reverse().map(function (y) {
+      var inc = incomeByYear[String(y.year)] || {};
+      return "<tr><td>" + y.year + "</td><td class='num'>" + won(y.revenue) +
+        "</td><td class='num'>" + won(y.vatBase) + "</td><td class='num'>" + won(y.taxPaid) +
+        "</td><td class='num'>" + won(inc.determinedTax) + "</td><td class='num'>" + won(inc.paidTax) + "</td></tr>";
+    }).join("");
+    if (!rowsA) rowsA = "<tr><td colspan='6' class='muted'>연도별 자료가 없습니다.</td></tr>";
+    $("tblYear").querySelector("tbody").innerHTML = rowsA;
+    $("yearNote").textContent = "매출(신고)은 부가세 신고 공급가액과 전자세금계산서·현금영수증 중 큰 값입니다. 종소세 열은 주민등록번호 축 신고서 기준입니다.";
+
+    // 표 B 부가세
+    var vat = det.vatReturn || {};
+    var rowsB = (vat.periods || []).map(function (p) {
+      var status = p.status || (p.taxBase ? "신고" : "—");
+      return "<tr><td>" + esc(p.period || "-") + "</td><td class='num'>" + won(p.taxBase) +
+        "</td><td class='num'>" + won(p.determinedTax) + "</td><td class='num'>" + won(p.paidTax) +
+        "</td><td>" + tag(p.term ? "구분 " + p.term : status, p.taxBase ? "ok" : "") + "</td></tr>";
+    }).join("");
+    if (!rowsB) rowsB = "<tr><td colspan='5' class='muted'>부가세 신고서 행이 없습니다.</td></tr>";
+    $("tblVat").querySelector("tbody").innerHTML = rowsB;
+    $("vatNote").textContent = "기수 " + (vat.count || 0) + "건 · 과세표준 합 " + man((vat.totals || {}).taxBase) +
+      " · 납부세액 합 " + man((vat.totals || {}).paidTax) + (vat.ok ? "" : " (조회 상태 " + (vat.status || "미확인") + ")");
+
+    // 표 C 종소세 신고서
+    var rowsC = (income.years || []).slice().reverse().map(function (y) {
+      var st = y.rows ? tag("OK", "ok") : tag(y.status || "0건", y.errorCode ? "no" : "amber");
+      return "<tr><td>" + y.year + "</td><td class='num'>" + won(y.taxBase) + "</td><td class='num'>" + won(y.determinedTax) +
+        "</td><td class='num'>" + won(y.paidTax) + "</td><td>" + st + "</td></tr>";
+    }).join("");
+    if (!rowsC) {
+      rowsC = "<tr><td colspan='5' class='muted'>" + esc(income.reason || income.note || "신고서 자료가 없습니다.") + "</td></tr>";
+    }
+    $("tblIncome").querySelector("tbody").innerHTML = rowsC;
+    $("incomeNote").textContent = income.used
+      ? "축: " + (income.axis || "주민등록번호 13자리") + " · 건수 " + (income.count || 0) +
+        " · 결정세액 합 " + man((income.totals || {}).determinedTax) + (income.note ? " · " + income.note : "")
+      : (income.reason || "조회하지 않았습니다.");
+
+    // 표 D 납부서
+    var napbu = det.napbu || {};
+    var rowsD = ["napbuIncome", "napbuVat", "napbuWht"].map(function (k) {
+      var n = napbu[k] || docs[k] || {};
+      if (!napbu[k] && !docs[k]) return "";
+      return "<tr><td>" + esc(n.label || k) + "</td><td class='num'>" + (n.count || 0) + "</td><td class='num'>" +
+        won(n.amount) + "</td><td>" + (n.hasPdf ? tag("있음", "ok") : tag("없음")) + "</td><td>" +
+        tag(n.status || "미확인", n.status === "OK" ? "ok" : "amber") + "</td></tr>";
+    }).join("");
+    if (!rowsD) rowsD = "<tr><td colspan='5' class='muted'>납부서 자료가 없습니다.</td></tr>";
+    $("tblNapbu").querySelector("tbody").innerHTML = rowsD;
+
+    // 검토 포인트
+    var pts = [];
+    (det.notes || []).forEach(function (n) { pts.push({ t: n, warn: true }); });
+    if (income.used && (income.totals || {}).determinedTax > 0) {
+      pts.push({ t: "종소세 결정세액 5년 합계 " + man(income.totals.determinedTax) + " — 실납부와 차액이 있으면 경정청구 검토 대상입니다." });
+    }
+    if (vat.count) pts.push({ t: "부가세 신고서 " + vat.count + "건 — 과세표준 대비 납부세액이 0인 기수는 면세·간이과세 여부를 확인하세요.", warn: true });
+    var biz = det.bizRegistrations || {};
+    if (biz.diagnosis) pts.push({ t: biz.diagnosis, warn: !biz.matched });
+    if (!pts.length) pts.push({ t: "자동 검토 포인트가 없습니다. 세부 표를 확인하세요." });
+    $("points").innerHTML = pts.map(function (p) {
+      return '<li class="' + (p.warn ? "warn" : "") + '">' + esc(p.t) + "</li>";
+    }).join("");
+
+    // 진단
+    $("bizDiag").innerHTML = "사업장 목록 " + (biz.rows || 0) + "곳 (원본 " + (biz.rawCount || 0) + "행) · 출처 " +
+      esc(biz.source || "-") + " · " + esc(biz.diagnosis || "");
+    var diags = Array.isArray(d.diagnostics) ? d.diagnostics : [];
+    $("diagBox").textContent = diags.map(function (x) {
+      return (x.ok ? "✔ " : "✘ ") + (x.label || x.key) + " · status=" + (x.status || "-") +
+        " · rows=" + (x.rows || 0) + (x.errorCode ? " · code=" + x.errorCode : "") +
+        (x.message ? " · " + x.message : "");
+    }).join("\n") || "진단 정보가 없습니다.";
+
+    $("saveNote").textContent = "";
+  }
+
+  function renderWorkers(cd) {
+    var rows = (cd.workers && cd.workers.rows) || [];
+    var body = rows.slice(0, 100).map(function (r) {
+      var nm = pick(r, ["GEUNROJA_NM", "EMP_NM", "NM", "성명"]);
+      return "<tr><td>" + esc(nm || "-") + "</td><td>" + ymd(pick(r, ["SJB_JAGYEOK_CHWIDEUK_DT", "GYB_GY_DT", "취득일"])) +
+        "</td><td>" + ymd(pick(r, ["SJB_JAGYEOK_SANGSIL_DT", "GYB_GY_GWANGYE_TO_DT", "상실일"])) +
+        "</td><td class='num'>" + won(pick(r, ["SJ_MM_AVG_BOSU_PRC", "SJ_BOSU_CHONGAK", "월평균보수"])) + "</td></tr>";
+    }).join("");
+    if (!body) body = "<tr><td colspan='4' class='muted'>근로자 행이 없습니다. (대표자 단독 사업장일 수 있습니다)</td></tr>";
+    $("tblWorkers").querySelector("tbody").innerHTML = body;
+
+    var years = (cd.payroll && cd.payroll.years) || [];
+    var pb = years.map(function (y) {
+      var total = 0;
+      var src = y.rows || [];
+      src.forEach(function (r) {
+        total += Number(String(pick(r, ["GYB_NYEONGGAN_BOSU_CHONGAK", "SJB_NYEONGGAN_BOSU_CHONGAK", "SJ_BOSU_CHONGAK"])).replace(/[^0-9.-]/g, "")) || 0;
+      });
+      if (!total) total = Number(y.total || 0);
+      return "<tr><td>" + y.year + "</td><td class='num'>" + (y.count || src.length || 0) + "</td><td class='num'>" + won(total) +
+        "</td><td>" + tag(y.status || "미확인", y.status === "OK" ? "ok" : "amber") + "</td></tr>";
+    }).join("");
+    $("tblPayroll").querySelector("tbody").innerHTML = pb || "<tr><td colspan='4' class='muted'>보수총액 자료가 없습니다.</td></tr>";
+
+    $("k4").textContent = (cd.employeeCount || 0) + "명";
+    $("k4x").textContent = "일용·기타 제외 · " + (cd.excludedEmployeeCount || 0) + "건 제외";
+    $("workerNote").textContent = (cd.workers && cd.workers.summaryText) || (cd.employeeSummary && cd.employeeSummary.summaryText) ||
+      "근로자 상세는 성명·취득일·상실일만 표시합니다(주민번호 미표시).";
+  }
+
+  function fmtBiz(v) {
+    var d = digits(v);
+    return d.length === 10 ? d.slice(0, 3) + "-" + d.slice(3, 5) + "-" + d.slice(5) : String(v || "");
+  }
+
+  /* ── 시트 저장 ─────────────────────────────────── */
+  window.saveToSheet = function () {
+    if (!lastData) { toast("저장할 결과가 없습니다."); return; }
+    var btn = $("sheetBtn");
+    btn.disabled = true;
+    btn.textContent = "저장 중...";
+    var d = lastData.data || {};
+    var det = lastData.detail || {};
+    var docs = d.taxDocs || {};
+    var s = lastData.bizSummary || {};
+    var sel = lastData.selectedBiz || {};
+    var income = det.incomeReturn || {};
+    var vat = det.vatReturn || {};
+    var now = new Date();
+    var receipt = "PD-" + now.toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000);
+
+    var yearLines = (d.years || []).map(function (y) {
+      var inc = (income.years || []).filter(function (x) { return String(x.year) === String(y.year); })[0] || {};
+      return y.year + ": 매출 " + won(y.revenue) + " / 부가세과세표준 " + won(y.vatBase) +
+        " / 납부 " + won(y.taxPaid) + " / 종소세 결정 " + won(inc.determinedTax) + " · 납부 " + won(inc.paidTax);
+    }).join("\n");
+
+    var workersText = comwelData
+      ? "상시 " + (comwelData.employeeCount || 0) + "명 | " +
+        ((comwelData.workers && comwelData.workers.summaryText) || "")
+      : "미확인";
+
+    var detailNote = "정밀수집(Admin) · 종소세신고서 " + (income.count || 0) + "건 · 부가세신고서 " + (vat.count || 0) +
+      "건 · 사업장목록 " + ((det.bizRegistrations || {}).rows || 0) + "곳" +
+      (income.note ? " · " + income.note : "") +
+      ((det.notes && det.notes.length) ? " · " + det.notes.join(" / ") : "");
+
+    var payload = {
+      receipt_no: receipt,
+      corp_type: "정밀수집(Admin) · 간편인증 완료",
+      owner_name: session ? session.userName : "",
+      biz_name: sel.bizName || s.bizName || $("bizName").value.trim() || "",
+      biz_no: fmtBiz(sel.bizNo || s.bizNo || digits($("bizNo").value)),
+      phone: session ? fmtPhonePlain(session.phone) : "",
+      email: "",
+      industry: "정밀수집(Admin)",
+      has_employees: workersText,
+      ref_code: staffName || "",
+      est_range: "",
+      sales_total: (d.years || []).reduce(function (a, y) { return a + (Number(y.revenue) || 0); }, 0),
+      purchase_total: (d.years || []).reduce(function (a, y) { return a + (Number(y.purchases) || 0); }, 0),
+      cash_sales: (d.cash || {}).sales || 0,
+      cash_purchase: (d.cash || {}).purchase || 0,
+      tax_paid_total: d.taxPaidTotal || 0,
+      napbu_income: (docs.napbuIncome || {}).amount || 0,
+      napbu_vat: (docs.napbuVat || {}).amount || 0,
+      napbu_wht: (docs.napbuWht || {}).amount || 0,
+      years_detail: yearLines,
+      help_detail: d.help && d.help.bookingDuty ? ("기장의무 " + d.help.bookingDuty + " · 추계경비율 " + (d.help.expenseRate || "-")) : "",
+      workers_detail: workersText,
+      status_detail: "정밀수집 · 조회 " + ((d.summary && d.summary.ok) || 0) + "/" + ((d.summary && d.summary.total) || 0) + " 성공",
+      detail_json: detailNote.slice(0, 480),
+      biz_status: sel.bizStatus || s.bizStatus || "",
+      biz_closed: (sel.bizClosed === true || s.bizClosed === true) ? "Y" : "",
+      biz_closed_date: sel.bizClosedDate || s.bizClosedDate || "",
+      biz_status_detail: sel.bizStatusDetail || s.bizStatusDetail || "",
+      carryover_status: (d.carryoverTax && d.carryoverTax.status) || "unknown",
+      carryover_amount: (d.carryoverTax && d.carryoverTax.amount) || 0,
+      // 관리자 내부 수집 기록 — 메일 알림은 보내지 않는다(시트에만 남긴다).
+      no_mail: true
+    };
+
+    fetch(WEBHOOK_URL, {
+      method: "POST",
+      mode: "no-cors",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function () {
+      $("saveNote").textContent = "구글시트에 저장 요청을 보냈습니다. 접수번호 " + receipt + " (유형: 정밀수집(Admin))";
+      toast("시트 저장 요청 완료 · " + receipt);
+    }).catch(function () {
+      $("saveNote").textContent = "시트 저장 요청이 실패했습니다. 잠시 후 다시 시도해 주세요.";
+    }).then(function () {
+      btn.disabled = false;
+      btn.textContent = "구글시트 저장";
+    });
+  };
+
+  function fmtPhonePlain(v) {
+    var d = digits(v);
+    if (d.length === 11) return d.slice(0, 3) + "-" + d.slice(3, 7) + "-" + d.slice(7);
+    if (d.length === 10) return d.slice(0, 3) + "-" + d.slice(3, 6) + "-" + d.slice(6);
+    return d;
+  }
+
+  window.backToForm = function () { setStep(1); };
+  window.resetAll = function () {
+    epoch += 1;
+    if (timer) { clearTimeout(timer); timer = null; }
+    session = null; helpRes = null; lastData = null; comwelSession = null; comwelData = null;
+    hPoll = 0; cPoll = 0;
+    ["bizName", "bizNo", "userName", "phone", "jumin"].forEach(function (id) { $(id).value = ""; $(id).classList.remove("invalid"); });
+    $("agree").checked = false;
+    showErr($("formErr"), ""); showErr($("flowErr"), "");
+    $("retryCheck").classList.add("hidden");
+    $("retryComwel").classList.add("hidden");
+    ["1", "2", "3", "4"].forEach(function (n) { setLine(n, "", "대기"); });
+    $("waitHint").textContent = "스마트폰에서 인증을 승인하시면 자동으로 조회가 시작됩니다.";
+    $("tblYear").querySelector("tbody").innerHTML = "";
+    $("tblVat").querySelector("tbody").innerHTML = "";
+    $("tblIncome").querySelector("tbody").innerHTML = "";
+    $("tblNapbu").querySelector("tbody").innerHTML = "";
+    $("tblWorkers").querySelector("tbody").innerHTML = "";
+    $("tblPayroll").querySelector("tbody").innerHTML = "";
+    $("points").innerHTML = "";
+    $("saveNote").textContent = "";
+    setStep(1);
+  };
+
+  // 화면 복귀 시 승인 확인을 앞당긴다(중복 과금 방지 가드를 두고 1회만).
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") return;
+    if (session && $("step2") && !$("step2").classList.contains("hidden") && $("d2").className.indexOf("ok") < 0) {
+      if (timer) { clearTimeout(timer); timer = null; }
+      setTimeout(function () { if (session) pollStatus(); }, 500);
+    }
+  });
+})();
+</script>
+</body>
+</html>
