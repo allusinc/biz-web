@@ -2479,7 +2479,7 @@
       if (data.authenticated) {
         setComwel({ state: "waiting", note: "승인 확인 완료 · 근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
         comwelCheckRetry = 0;
-        await checkComwelData();
+        await checkComwelData(false, { approved: true });
         return;
       }
       // 토큰이 만료·무효면 계속 기다려도 풀리지 않으므로 다시 요청하도록 안내한다.
@@ -2537,11 +2537,16 @@
    * 승인 확인 + 내역 조회는 회당 20P+100P 가 나간다. 진행 중에 겹쳐 들어온 호출(버튼 연타·
    * 화면 복귀·폴링)은 버리고, 끝나면 플래그를 반드시 내린다.
    */
-  async function checkComwelData(manual) {
+  async function checkComwelData(manual, opts) {
     if (!comwelSession || !lastLiveData) return;
     if (comwelChecking) return;
     // /check 도 내부에서 LoginCheck(20P)를 부르므로 같은 예산에서 차감한다.
-    if (!comwelSpendCheck(Boolean(manual))) {
+    // 단, 방금 승인이 확인되어 이어지는 1회(opts.approved)는 예산이 딱 떨어졌어도 허용한다 —
+    // 승인까지 해 놓고 "확인 횟수를 다 쒼습니다"로 끝나면 안 된다.
+    const approvedRun = Boolean(opts && opts.approved);
+    const spent = comwelSpendCheck(Boolean(manual));
+    if (!spent && approvedRun) comwelPollCount += 1;   // 초과분 1회만 허용(회계상 기록)
+    if (!spent && !approvedRun) {
       setComwel({
         state: "waiting",
         showCheck: false,
