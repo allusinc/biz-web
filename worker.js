@@ -204,7 +204,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.16-biz";
+const WORKER_VERSION = "2026-12-10.17-biz";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -1538,19 +1538,13 @@ async function sendHometaxAuthFamily(session, body, path, opts = {}) {
 const HOMETAX_LOGINCHECK_V1 = "/api/v1.0/hometaxsimpleauth/logincheck";
 
 /**
- * 홈택스 간편인증 완료여부 확인.
+ * 홈택스 간편인증 완료여부 확인 — **v1.0 logincheck** 로 나간다.
  *
- * ⚠ 2026-12-10 22:0x 실측 확정 — **v1.0 logincheck 는 이 계약에서 동작하지 않는다.**
- *   가짜 토큰으로 네 모양(object:number · flat:number · object:alias · object:tokenenc)을
- *   모두 보내 봤으나 전부 HTTP 500 "An error has occurred." 만 돌아왔고 과금도 사유도 없었다.
- *   → 승인을 기다리는 동안 이 호출이 계속 500 이므로 '승인됨'으로 넘어갈 수 없었다
- *     (21:45 자동 조회가 시작되지 않은 직접 원인. 포인트 내역에 logincheck 0건인 것도
- *      과금 전 거부였기 때문이다).
- *   같은 본문을 **v2.0** (/api/v2.0/HometaxSimpleAuth/LoginCheck) 으로 보내면
- *     HTTP 200 · Status Error · ErrorCode 8801009 · TargetCode OACX_TOKEN_ERROR · Result false
- *   로 정상 응답한다(공식 데모 H-LoginCheck.html 의 URL·BODY 와 일치: Auth 객체 +
- *    신원 3필드 암호화 + Token·CxId·TxId·ReqTxId 평문).
- *   승인되면 같은 호출이 Status OK / Result true 로 바뀐다.
+ * ⚠ 2026-12-10.14 회귀 기록: 승인 확인만 v2.0 LoginCheck 로 바꿨더니 v2.0 은 v1.0 토큰을
+ *   읽지 못해(8801009/OACX_TOKEN_ERROR) 승인을 마쳐도 자동 조회·수동 버튼이 모두 막혔다.
+ *   인증 요청(/api/hometax/auth)이 v1.0 토큰을 발급하므로 확인도 v1.0 이어야 한다(.15 복구).
+ *   v1.0 미승인 응답은 사유 없는 500(과금 없음)이라 승인 전 폴링 비용도 나가지 않는다.
+ *   승인이 확정되지 않으면 신고도움(uternaat32, 100P) 응답 내용으로 한 번 더 판정한다.
  */
 async function hometaxLoginCheck(apiKey, body, sessionOverride) {
   const session = sessionOverride || await createTilkoSession(apiKey);
@@ -2633,7 +2627,9 @@ export default {
           hometax_amount_keys: ["TotaAmt", "ogntxSbtrPmtTxamt", "totaTrsAmt", "stasAmt"],
           comwel_payroll_years: YEARS_BACK, // 보수총액 신고내역 보험년도별 조회(빈 2년 연속이면 중단)
           comwel_employee_distinct: true,   // 5년 합산 중복 제거 + 대표자 본인 제외
-          comwel_check_skip_logincheck: true // 2026-12-10.16: /check 의 skipLoginCheck — LoginCheck 중복 호출 제거
+          comwel_check_skip_logincheck: true, // 2026-12-10.16: /check 의 skipLoginCheck — LoginCheck 중복 호출 제거
+          hometax_help_prefetch: "always", // 2026-12-10.17: /status 의 help 를 사업장목록 성공 여부와 무관하게 재사용(100P 절약)
+          fetch_timeout_guard: true      // 2026-12-10.17: 프론트 fetch 타임아웃 — 「조회 중」 화면이 영구 정지하지 않게
         }
       });
     }
@@ -2898,36 +2894,38 @@ export default {
         //    (2026-12-10.13 에서 이 경로로 1단계 조회가 정상 완료됐다 — 21:45 시트 기록 참조)
         //    /api/hometax/status 가 이미 확인해 넘겨준 응답(body.helpRes)이 있으면 다시 부르지 않는다.
         let prefetched = {};
-        if (authState !== "ok") {
-          const nowYear = new Date().getFullYear();
-          if (body.helpRes && body.helpRes.Status === "OK") {
-            prefetched = { help: { res: body.helpRes, job: hometaxHelpJob(nowYear) } };
-            authState = "ok";
-          } else {
-            const probe = await probeHometaxAuth(session, body, nowYear);
-            if (probe.res?.Status !== "OK") {
-              return json({
-                ok: false,
-                authenticated: false,
-                pending: true,
+        const nowYear = new Date().getFullYear();
+        // /api/hometax/status 가 uternaat32 로 승인을 확인하며 받아 온 신고도움 응답(body.helpRes)이
+        // 있으면 그대로 쓴다 — 사업장목록으로 인증이 이미 확인된 경우(authState === "ok")에도
+        // 재사용해야 100P 를 두 번 내지 않는다. (이전에는 authState 가 ok 면 이 분기를 통째로
+        // 건너뛰어, 승인 확인에서 받아 온 도움 응답을 버리고 신고도움을 다시 조회했다.)
+        if (body.helpRes && body.helpRes.Status === "OK") {
+          prefetched = { help: { res: body.helpRes, job: hometaxHelpJob(nowYear) } };
+          if (authState !== "ok") authState = "ok";
+        } else if (authState !== "ok") {
+          const probe = await probeHometaxAuth(session, body, nowYear);
+          if (probe.res?.Status !== "OK") {
+            return json({
+              ok: false,
+              authenticated: false,
+              pending: true,
+              status: probe.res?.Status || null,
+              errorCode: probe.res?.ErrorCode ?? null,
+              targetCode: probe.res?.TargetCode || null,
+              detail: hometaxDetailText(probe.res) || (loginDiag ? diagDetailText(loginDiag) : null),
+              message: "아직 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요.",
+              diagnostics: [{
+                label: probe.job.label,
+                path: probe.job.path,
                 status: probe.res?.Status || null,
                 errorCode: probe.res?.ErrorCode ?? null,
-                targetCode: probe.res?.TargetCode || null,
-                detail: hometaxDetailText(probe.res) || (loginDiag ? diagDetailText(loginDiag) : null),
-                message: "아직 인증이 완료되지 않았습니다. 스마트폰에서 승인한 뒤 다시 눌러 주세요.",
-                diagnostics: [{
-                  label: probe.job.label,
-                  path: probe.job.path,
-                  status: probe.res?.Status || null,
-                  errorCode: probe.res?.ErrorCode ?? null,
-                  message: cleanMessage(probe.res?.TargetMessage || probe.res?.Message),
-                  http: probe.res?._http ?? null
-                }]
-              });
-            }
-            prefetched = { help: probe };
-            authState = "ok";
+                message: cleanMessage(probe.res?.TargetMessage || probe.res?.Message),
+                http: probe.res?._http ?? null
+              }]
+            });
           }
+          prefetched = { help: probe };
+          authState = "ok";
         }
 
         if (!bizNo) {

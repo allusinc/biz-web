@@ -1214,6 +1214,37 @@
 <script>
   const WEBHOOK_URL = "https://script.google.com/macros/s/AKfycbzyfMUSclI_97biyqaGY0khpXjpLDsZoplnlVGrU7KFALNMGG2KgD-aUkh_c0OlpPEU/exec";
 
+  /**
+   * 서버 호출 공통 — 응답이 오지 않을 때(모바일 네트워크 끊김·통신 지연) 화면이
+   * "조회 중…" 상태로 영원히 멈추지 않도록 시간 제한을 둔다.
+   * 시간을 넘기면 fetch 를 중단(abort)하고 오류로 끝나서 각 화면의 catch 가
+   * 버튼·안내를 정상 상태로 되돌린다(2026-12-10.17).
+   */
+  const FETCH_TIMEOUT_MS = 30000;        // 인증 요청·승인 확인(짧은 호출)
+  const FETCH_TIMEOUT_LONG_MS = 120000;  // 홈택스/고용·산재 내역 조회(틸코 다중 호출)
+  const FETCH_TIMEOUT_ESTIMATE_MS = 20000;
+  async function postJson(url, body, timeoutMs, extraHeaders) {
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const init = {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" }, extraHeaders || {}),
+      body: JSON.stringify(body || {})
+    };
+    if (ctrl) init.signal = ctrl.signal;
+    let timer = null;
+    const timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        try { if (ctrl) ctrl.abort(); } catch (e) { /* 무시 */ }
+        reject(new Error("응답이 늦어 조회를 멈췄습니다. 잠시 후 다시 시도해 주세요."));
+      }, timeoutMs || FETCH_TIMEOUT_MS);
+    });
+    try {
+      return await Promise.race([fetch(url, init), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   let selectedRegion = "수도권";
   let selectedType = "법인사업자";
   let youthCount = 1;
@@ -1393,8 +1424,9 @@
     // 시트에는 업무에 쓰는 값만 남긴다 — 주민등록번호는 보내지 않고(업종 칸 비움),
     // 상호·주소가 확인되지 않았으면 빈 칸, 직원여부는 인원 한 줄만 적는다.
     const payload = {
-      receipt_no: (stage === "완료" ? "AUTH-OK-" : "AUTH-REQ-") + new Date().toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000),
-      corp_type: (fields.biz_closed === "Y" ? "[폐업사업장] " : "") + "간편인증 " + stage + " (" + provider + ")",
+      receipt_no: (stage === "완료" ? "AUTH-OK-" : stage === "근로자" ? "AUTH-EMP-" : "AUTH-REQ-") + new Date().toISOString().slice(2, 10).replace(/-/g, "") + "-" + Math.floor(1000 + Math.random() * 9000),
+      corp_type: (fields.biz_closed === "Y" ? "[폐업사업장] " : "") +
+        (stage === "근로자" ? "근로자 내역 2단계 (" + provider + ")" : "간편인증 " + stage + " (" + provider + ")"),
       owner_name: liveSession.userName,
       biz_name: stage === "요청" ? "" : sheetBizName(extra.bizName),
       biz_no: sheetBizNo(extra.bizNo || liveBizNoValue()),
@@ -1405,6 +1437,8 @@
         ? "간편인증 요청"
         : (workers ? workers : "홈택스 조회 완료"),
       ref_code: liveStaffName || "",
+      // 2단계(근로자) 줄은 참고용 기록이므로 같은 건에 대해 메일을 또 보내지 않는다.
+      ...(stage === "근로자" ? { no_mail: true } : {}),
       ...fields
     };
     try {
@@ -1415,6 +1449,25 @@
         body: JSON.stringify(payload)
       });
     } catch (_) {}
+  }
+
+  /**
+   * 2단계에서 확인한 근로자 인원·이름·근무기간과 최종 예상 환급 구간을 시트에 한 줄로 남긴다.
+   * 1단계 조회 직후에 저장되는 "간편인증 완료" 줄은 그 시점에 근로자 정보가 아직 없어
+   * "미확인"으로 들어간다. 그래서 2단계가 끝난 뒤 이 보강 줄을 따로 남긴다(세션당 1회).
+   *  · 메일은 보내지 않는다(no_mail) — 같은 건으로 메일이 두 번 가지 않게.
+   */
+  function saveComwelToSheet() {
+    if (comwelSheetSaved || !lastLiveData || !liveSession) return;
+    comwelSheetSaved = true;
+    const data = lastLiveData;
+    const s = data.bizSummary || {};
+    const allBiz = Array.isArray(s.allBiz) ? s.allBiz : [];
+    const sel = data.selectedBiz || allBiz[0] || {};
+    const bizName = allBiz.map((b) => b.bizName).filter(Boolean).join(", ") || sel.bizName || s.bizName || "";
+    const bizNo = allBiz.map((b) => b.bizNo).filter(Boolean).join(", ") || sel.bizNo || s.bizNo || liveBizNoValue();
+    const addr = allBiz.map((b) => b.addr).filter(Boolean).join(" / ") || sel.addr || s.addr || "";
+    saveAuthToSheet("근로자", { bizName, bizNo, addr, fields: buildDetail(data) });
   }
 
   function scrollToAnchor(id, instant) {
@@ -1623,15 +1676,11 @@
     hometaxStatusInFlight = true;
     let approved = false;
     try {
-      const res = await fetch("/api/hometax/status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify({
-          ...liveSession,
-          bizNo: liveBizNoValue(),
-          staffCode: staffCodeValue()
-        })
-      });
+      const res = await postJson("/api/hometax/status", {
+        ...liveSession,
+        bizNo: liveBizNoValue(),
+        staffCode: staffCodeValue()
+      }, FETCH_TIMEOUT_MS, staffHeaders());
       const data = await res.json();
       if (epoch !== hometaxEpoch || !liveSession) return;
       approved = Boolean(data && data.authenticated);
@@ -1697,11 +1746,9 @@
     btn.textContent = "간편인증 요청 중...";
 
     try {
-      const res = await fetch("/api/hometax/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify({ authType: liveAuthType, userName, birthDate, phone, staffCode })
-      });
+      const res = await postJson("/api/hometax/auth",
+        { authType: liveAuthType, userName, birthDate, phone, staffCode },
+        FETCH_TIMEOUT_MS, staffHeaders());
       const json = await res.json();
       if (!json.ok || !json.auth) {
         throw new Error(json.targetMessage || json.message || "간편인증 요청에 실패했습니다.");
@@ -1722,6 +1769,8 @@
         reqTxId: json.auth.ReqTxId
       };
       saveAuthToSheet("요청", { bizNo: bizNoDigits });
+      // 새 인증 세션이므로 이전 고객의 조회 결과·근로자 정보를 모두 비운다.
+      resetReportState();
       // 1단계: 승인만 하면 조회가 자동으로 시작되게 확인을 걸어 둔다.
       resetHometaxAutoWatch();
       startHometaxAutoWatch();
@@ -1754,9 +1803,13 @@
     if (!liveSession) return;
     // 자동 확인과 수동 버튼이 겹쳐 두 번 조회(포인트 2배)하지 않게 막는다.
     if (hometaxCheckRunning) return;
+    // 이미 같은 사업자번호로 조회를 마쳤는데 버튼을 또 누른 경우 — 조회 비용이 다시 나가므로 한 번 확인한다.
+    if (!auto && hometaxCheckDone && hometaxCheckedBizNo && liveBizNoValue() === hometaxCheckedBizNo) {
+      if (!confirm("이미 조회를 마쳤습니다.\n다시 조회하면 조회 비용이 다시 발생합니다. 다시 조회할까요?")) return;
+    }
     hometaxCheckRunning = true;
     clearHometaxPollTimer();
-    // 수동으로 눈르면 자동 확인은 더 하지 않는다.
+    // 수동으로 버튼을 누르면 자동 확인은 더 하지 않는다.
     if (!auto) hometaxAutoStopped = true;
     const errEl = document.getElementById("liveError");
     errEl.classList.add("hidden");
@@ -1771,17 +1824,13 @@
     btn.textContent = auto ? "자동으로 조회 중..." : "홈택스 내역 조회 중...";
 
     try {
-      const res = await fetch("/api/hometax/check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify({
-          ...liveSession,
-          bizNo: liveBizNoValue(),
-          staffCode: staffCodeValue(),
-          // 승인 확인에서 신고도움 응답을 이미 받았으면 그대로 보낸다 — 100P 를 두 번 내지 않는다.
-          ...(hometaxHelpRes ? { helpRes: hometaxHelpRes } : {})
-        })
-      });
+      const res = await postJson("/api/hometax/check", {
+        ...liveSession,
+        bizNo: liveBizNoValue(),
+        staffCode: staffCodeValue(),
+        // 승인 확인에서 신고도움 응답을 이미 받았으면 그대로 보낸다 — 100P 를 두 번 내지 않는다.
+        ...(hometaxHelpRes ? { helpRes: hometaxHelpRes } : {})
+      }, FETCH_TIMEOUT_LONG_MS, staffHeaders());
       const data = await res.json();
       if (!data.ok || !data.authenticated) {
         // 서버가 확인한 실제 코드(예: 8801009/OACX_TOKEN_ERROR)를 함께 보여 준다 — 원인 파악용.
@@ -1792,6 +1841,7 @@
 
       lastLiveData = data;
       hometaxCheckDone = true;   // 이번 세션 조회 완료 — 자동 확인을 더 하지 않는다
+      hometaxCheckedBizNo = liveBizNoValue();
       renderReport(data);
       // 조회가 끝났으니 대기 안내는 치운다(아래 결과에 사업장 목록·예상 환급이 나온다).
       document.getElementById("liveWaitBox").classList.add("hidden");
@@ -1822,11 +1872,35 @@
   let liveEmployees = null;
   let liveYouth = null;
   let liveWorkerNames = "";
+  let comwelResolved = false;   // 2단계에서 근로자 내역을 실제로 확인했는지(0명도 '확인됨')
   let liveMetro = true;
   let comwelSession = null;
   let liveSavedSession = null;
+  let comwelSheetSaved = false; // 2단계 결과 시트 기록을 이미 보냈는지(같은 세션 중복 방지)
+  let lastReportBizKey = "";    // 마지막으로 화면에 그린 사업자번호 — 바뀌면 근로자 정보를 지운다
+  let hometaxCheckedBizNo = ""; // 조회를 마친 사업자번호 — 같은 번호 재조회는 확인을 받는다
   let lastLiveDetail = null;
   let lastLiveBizType = "";
+
+  /**
+   * 새 간편인증을 시작할 때 이전 고객의 조회 결과를 모두 비운다.
+   * (비우지 않으면 앞 고객의 근로자 인원·이름·예상 구간이 다음 고객 행에 섞여 저장된다)
+   */
+  function resetReportState() {
+    lastLiveData = null;
+    liveEmployees = null;
+    liveYouth = null;
+    liveWorkerNames = "";
+    comwelResolved = false;
+    liveMetro = true;
+    lastLiveDetail = null;
+    lastLiveBizType = "";
+    lastEstimateText = "";
+    liveSavedSession = null;
+    comwelSheetSaved = false;
+    lastReportBizKey = "";
+    hometaxCheckedBizNo = "";
+  }
 
   /** 사업자등록번호: 화면에 입력된 값만 쓴다 (저장값으로 대신 채우지 않는다) */
   function liveBizNoValue() {
@@ -1951,7 +2025,9 @@
     const helpText = help && (help.bookingDuty || help.expenseRate)
       ? "기장의무 " + (help.bookingDuty || "-") + " · 추계경비율 " + (help.expenseRate || "-") + " · 귀속 " + (help.year || "-")
       : "";
-    const workersText = liveEmployees
+    const workersText = comwelResolved
+      ? sheetWorkers(liveYouth || 0, Math.max((Number(liveEmployees) || 0) - (Number(liveYouth) || 0), 0), liveWorkerNames)
+      : liveEmployees
       ? sheetWorkers(liveYouth, liveEmployees - (liveYouth || 0), liveWorkerNames)
       : "미확인";
     // 조회상태는 한눈에 보이는 요약만 — 실패한 API 이름을 줄줄이 적지 않는다.
@@ -2050,7 +2126,8 @@
     };
   }
 
-  function renderReport(data) {
+  function renderReport(data, opts) {
+    const keepWorkers = Boolean(opts && opts.keepWorkers);
     const box = document.getElementById("liveResultBox");
     const s = data.bizSummary || {};
     const allBiz = Array.isArray(s.allBiz) ? s.allBiz : [];
@@ -2064,6 +2141,31 @@
     const bizType = sel.bizType || s.bizType || (inputNo ? "직접 입력한 사업자번호로 조회" : "-");
     const addr = sel.addr || s.addr || "-";
     const est = data.estimation || {};
+
+    // 사업장이 바뀌었으면(다른 사업장 선택·다른 사업자번호 재조회) 앞 사업장의 근로자 인원·이름을 지운다.
+    //  — 그대로 두면 다른 사업장 행에 앞 사업장 근로자가 저장된다.
+    const bizKeyNow = String(bizNo || "");
+    if (!keepWorkers && lastReportBizKey && bizKeyNow && bizKeyNow !== lastReportBizKey) {
+      liveEmployees = null;
+      liveYouth = null;
+      liveWorkerNames = "";
+      comwelResolved = false;
+      comwelSheetSaved = false;
+      comwelSession = null;
+      clearTimeout(comwelPollTimer);
+      comwelPollTimer = null;
+      comwelInFlight = false;
+      comwelChecking = false;
+      comwelRetryPending = false;
+      comwelEpoch += 1;
+      comwelUi = {
+        state: "idle",
+        note: "사업장이 바뀌었습니다. 근로자 내역(2단계)은 아래 '고용·산재토탈 간편인증 다시 요청'으로 확인해 주세요.",
+        showCheck: false,
+        showAuth: true
+      };
+    }
+    if (bizKeyNow) lastReportBizKey = bizKeyNow;
 
     if (!liveEmployees && est.basis) {
       liveEmployees = est.basis.employees;
@@ -2185,23 +2287,37 @@
     const btn = document.getElementById("liveCheckBtn");
     if (btn) { btn.disabled = true; btn.textContent = "사업장 내역 조회 중..."; }
     try {
-      const res = await fetch("/api/hometax/check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify({
-          ...liveSession,
-          staffCode: staffCodeValue(),
-          bizNo,
-          skipBizList: true,
-          bizMeta: (lastLiveData && lastLiveData.bizSummary && lastLiveData.bizSummary.allBiz) || []
-        })
-      });
+      const res = await postJson("/api/hometax/check", {
+        ...liveSession,
+        staffCode: staffCodeValue(),
+        bizNo,
+        skipBizList: true,
+        bizMeta: (lastLiveData && lastLiveData.bizSummary && lastLiveData.bizSummary.allBiz) || []
+      }, FETCH_TIMEOUT_LONG_MS, staffHeaders());
       const data = await res.json();
       if (!data.ok || !data.authenticated) throw new Error(data.message || "조회에 실패했습니다.");
+      // 다른 사업장을 조회하면 앞 사업장의 근로자 이름·2단계 상태를 지운다.
+      // (인원 칸은 화면에 입력된 값을 그대로 이어 쓴다)
+      liveWorkerNames = "";
+      comwelResolved = false;
+      comwelSession = null;
+      comwelSheetSaved = false;
+      comwelInFlight = false;
+      comwelChecking = false;
+      comwelRetryPending = false;
+      clearTimeout(comwelPollTimer);
+      comwelPollTimer = null;
+      comwelEpoch += 1;
+      comwelUi = {
+        state: "idle",
+        note: "사업장이 바뀌었습니다. 근로자 내역(2단계)은 아래 '고용·산재토탈 간편인증 다시 요청'으로 확인해 주세요.",
+        showCheck: false,
+        showAuth: true
+      };
       liveEmployees = Number(document.getElementById("liveYouth")?.value || 0) + Number(document.getElementById("liveGeneral")?.value || 0);
       liveYouth = Number(document.getElementById("liveYouth")?.value || 0);
       lastLiveData = data;
-      renderReport(data);
+      renderReport(data, { keepWorkers: true });
     } catch (e) {
       alert(e.message);
     } finally {
@@ -2216,18 +2332,14 @@
     liveEmployees = liveYouth + general;
     const d = lastLiveData.data || {};
     try {
-      const res = await fetch("/api/estimate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          years: d.years || [],
-          taxPaidTotal: d.taxPaidTotal || 0,
-          employees: liveEmployees,
-          youthEmployees: liveYouth,
-          metro: liveMetro,
-          cashSales: (d.cash && d.cash.sales) || 0
-        })
-      });
+      const res = await postJson("/api/estimate", {
+        years: d.years || [],
+        taxPaidTotal: d.taxPaidTotal || 0,
+        employees: liveEmployees,
+        youthEmployees: liveYouth,
+        metro: liveMetro,
+        cashSales: (d.cash && d.cash.sales) || 0
+      }, FETCH_TIMEOUT_ESTIMATE_MS);
       const data = await res.json();
       if (!data.ok) throw new Error(data.message || "계산에 실패했습니다.");
       lastLiveData.estimation = data.estimation;
@@ -2388,6 +2500,7 @@
 
   async function startComwelAuth(auto) {
     if (!liveSession) return;
+    if (comwelAuthing) return;   // 버튼 연타·자동 연결이 겹쳐 인증 알림이 두 번 가지 않게
     clearTimeout(comwelPollTimer);
     comwelPollTimer = null;
     comwelEpoch += 1;      // 이전 대기·재확인 루프(늦게 도착한 응답)를 모두 무효화한다
@@ -2401,18 +2514,14 @@
     comwelAuthing = true;
     setComwel({ state: "authing", note: auto ? "홈택스 인증이 끝나 이어서 요청합니다…" : "", showAuth: false, showCheck: false });
     try {
-      const res = await fetch("/api/comwel/auth", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify({
-          staffCode: staffCodeValue(),
-          authType: liveSession.authType,
-          userName: liveSession.userName,
-          birthDate: liveSession.birthDate,
-          phone: liveSession.phone,
-          jumin: liveSession.juminFormatted
-        })
-      });
+      const res = await postJson("/api/comwel/auth", {
+        staffCode: staffCodeValue(),
+        authType: liveSession.authType,
+        userName: liveSession.userName,
+        birthDate: liveSession.birthDate,
+        phone: liveSession.phone,
+        jumin: liveSession.juminFormatted
+      }, FETCH_TIMEOUT_MS, staffHeaders());
       const data = await res.json();
       if (!data.ok || !data.auth) {
         throw new Error(comwelKoMessage(data.message, "고용·산재토탈 간편인증 요청을 보내지 못했습니다. 잠시 후 다시 시도해 주세요."));
@@ -2502,11 +2611,9 @@
     comwelInFlight = true;
     let tickNote = "";
     try {
-      const res = await fetch("/api/comwel/status", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify(Object.assign({}, comwelSession, { staffCode: staffCodeValue() }))
-      });
+      const res = await postJson("/api/comwel/status",
+        Object.assign({}, comwelSession, { staffCode: staffCodeValue() }),
+        FETCH_TIMEOUT_MS, staffHeaders());
       const data = await res.json();
       // 그 사이 새 인증을 요청했거나 수동 확인이 시작됐으면 이 응답은 버린다(중복 과금 방지).
       if (epoch !== comwelEpoch || !comwelSession) return;
@@ -2584,8 +2691,8 @@
       setComwel({
         state: "waiting",
         showCheck: false,
-        showAuth: false,
-        note: "확인 횟수를 모두 사용했습니다. 담당 세무사가 직접 확인해 연락드리겠습니다."
+        showAuth: true,   // 더 확인할 수 없으니 다시 요청/재조회 버튼을 남긴다(막다른 화면 방지)
+        note: "자동 확인을 모두 마쳤습니다. 스마트폰에서 승인하셨다면 '고용·산재토탈 간편인증 다시 요청'을 눌러 한 번만 더 확인해 주세요."
       });
       return;
     }
@@ -2619,15 +2726,11 @@
         });
         return;
       }
-      const res = await fetch("/api/comwel/check", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...staffHeaders() },
-        body: JSON.stringify(Object.assign({}, comwelSession, {
-          bizNo: bizNo,
-          staffCode: staffCodeValue(),
-          skipLoginCheck: skipLoginCheck
-        }))
-      });
+      const res = await postJson("/api/comwel/check", Object.assign({}, comwelSession, {
+        bizNo: bizNo,
+        staffCode: staffCodeValue(),
+        skipLoginCheck: skipLoginCheck
+      }), FETCH_TIMEOUT_LONG_MS, staffHeaders());
       const data = await res.json();
       if (epoch !== comwelEpoch) return;   // 새 인증 요청이 들어왔으면 이 응답은 버린다
       if (!data.ok || !data.authenticated) {
@@ -2715,9 +2818,14 @@
         : countWorkers(workers.rows || []);
       // 근로자 이름·근무기간(입사~퇴사) — 서버가 만든 한 줄 요약을 시트·화면에 그대로 쓴다.
       liveWorkerNames = String(workers.summaryText || "").trim();
+      // 2단계가 실제로 끝났다 — 0명이라도 "확인된 0명"으로 기록한다(미확인과 구분).
+      comwelResolved = true;
       if (workerCount > 0) {
         liveEmployees = workerCount;
         liveYouth = Math.min(liveYouth || 0, workerCount);
+      } else {
+        liveEmployees = 0;
+        liveYouth = 0;
       }
 
       // 근로자 건수·보수총액 같은 상세 금액은 고객 화면에 표시하지 않는다.
@@ -2739,29 +2847,28 @@
       });
 
       const d = lastLiveData.data || {};
-      const estRes = await fetch("/api/estimate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          years: d.years || [],
-          taxPaidTotal: d.taxPaidTotal || 0,
-          employees: liveEmployees,
-          youthEmployees: liveYouth,
-          metro: liveMetro,
-          cashSales: (d.cash && d.cash.sales) || 0
-        })
-      });
+      const estRes = await postJson("/api/estimate", {
+        years: d.years || [],
+        taxPaidTotal: d.taxPaidTotal || 0,
+        employees: liveEmployees,
+        youthEmployees: liveYouth,
+        metro: liveMetro,
+        cashSales: (d.cash && d.cash.sales) || 0
+      }, FETCH_TIMEOUT_ESTIMATE_MS);
       const estData = await estRes.json();
       if (estData.ok) {
         lastLiveData.estimation = estData.estimation;
         renderReport(lastLiveData);   // comwel 박스는 comwelUi 상태로 다시 그려진다.
+        saveComwelToSheet();          // 근로자·최종 예상 구간을 시트에 보강 기록(1회)
       } else {
         setComwel({});
+        saveComwelToSheet();
       }
     } catch (e) {
       // 근로자 내역까지 이미 확인된 뒤(예상 환급 재계산 단계)의 오류라면 완료 상태를 되돌리지 않는다.
       if (comwelUi.state === "done") {
         setComwel({});
+        saveComwelToSheet();   // 재계산만 실패해도 근로자 정보는 남긴다
         return;
       }
       setComwel({
