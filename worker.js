@@ -1370,9 +1370,11 @@ function estimateRefund({ years, taxPaidTotal, employees, youthEmployees, metro,
   }
 
   // 실제 납부세액을 넘는 환급은 불가능하므로 상한을 납부세액으로 제한
+  // (min·max 는 만원 단위, taxPaidTotal 은 원 단위 — 단위를 맞춰야 상한이 걸린다)
   if (taxPaidTotal > 0) {
-    min = Math.min(min, Math.round(taxPaidTotal * 0.9));
-    max = Math.min(max, taxPaidTotal);
+    const paidMan = Math.round(Number(taxPaidTotal) / 10000);
+    min = Math.min(min, Math.round(paidMan * 0.9));
+    max = Math.min(max, paidMan);
   }
 
   if (max === 0 && salesTotal > 0 && taxPaidTotal > 0) {
