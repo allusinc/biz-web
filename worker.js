@@ -71,6 +71,12 @@
  *      → 인증 요청 시각(authAt)을 받아 3분(COMWEL_TOKEN_GRACE_MS) 안의 토큰 오류는 `pending`으로 본다.
  *      → 명백한 거절·만료 문구(AUTH_REJECT_RE)는 그대로 사유를 보여 준다.
  *
+ *  ⚠ 2026-12-10.5 승인대기 UX 보강 (12:31 실테스트 — LoginCheck 3회 후 중단)
+ *    - 폰 승인 직후 '승인 완료' 버튼을 누르면 공단 반영 시차(2~5초)로 pending 이 오고,
+ *      프론트가 그대로 멈춰 "아직 승인이 확인되지 않았습니다"에 갇히는 문제.
+ *      → 확인 응답이 pending 이면 4초 간격 3회 더 확인한 뒤에만 안내하고, 자동 확인은 계속된다.
+ *      → 자동 확인은 인증 알림 후 6초 뒤 첫 시도, 이후 8초 간격 최대 8회(20P×8 = 최대 160P).
+ *
  *  Runtime rules (2026-12-07/08 live runs, tilko.net point log):
  *  - Cloudflare Workers 는 한 요청에 동시 연결 6개까지만 연다. 17개를 Promise.all 로
  *    쏘면 대부분이 틸코에 닿기 전에 죽는다(12-07 실행: 18건 중 8건만 도달).
@@ -85,7 +91,7 @@
 
 const TILKO_BASE = "https://api.tilko.net";
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-10.4-biz";
+const WORKER_VERSION = "2026-12-10.5-biz";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -1352,7 +1358,10 @@ export default {
           comwel_pending_grace_ms: COMWEL_TOKEN_GRACE_MS,
           comwel_reason_detail: true,   // LoginCheck 실제 사유를 message/detail로 전달
           comwel_error_codes: true,     // 데이터 API 실패 시 ErrorCode/TargetCode를 errorCodes로 전달
-          comwel_poll_interval_ms: 12000,
+          comwel_poll_interval_ms: 8000,
+          comwel_poll_first_ms: 6000,       // 폰 승인 직후 첫 확인(짧게) — 이후 8초 간격
+          comwel_poll_max: 8,
+          comwel_check_retry: 3,            // 확인 중 미승인이면 4초 간격 3회 재확인(중단 없음)
           auto_chain: true,
           biz_status: true
         }

@@ -10,7 +10,7 @@
   <meta property="og:description" content="최근 5년간 더 납부한 법인세·종합소득세와 누락된 세액공제를 1분 만에 확인하는 세금환급조회. 도운세무회계사무소 소속 세무사의 정밀 검토를 무료로 신청하세요." />
   <meta property="og:url" content="https://www.check-tax.co.kr/" />
   <meta name="theme-color" content="#0f2547" />
-  <meta name="build" content="2026-12-10.4" />
+  <meta name="build" content="2026-12-10.5" />
   <link rel="canonical" href="https://www.check-tax.co.kr/" />
   <script src="/brand.js?v=20261209b"></script>
   <link rel="preconnect" href="https://cdn.jsdelivr.net" />
@@ -1694,7 +1694,9 @@
       clearTimeout(comwelPollTimer);
       comwelAutoStarted = false;
       comwelSession = null;
+      comwelEpoch += 1;      // 새 인증 세션 — 진행 중이던 대기·재확인 루프를 모두 무효화
       comwelPollCount = 0;
+      comwelCheckRetry = 0;
       comwelUi = { state: "idle", note: "", showCheck: false, showAuth: false };
       document.getElementById("liveWaitBox").classList.remove("hidden");
       document.getElementById("liveResultBox").classList.add("hidden");
@@ -2089,11 +2091,20 @@
 
   // ── 고용·산재토탈 연속 인증 (1/2 홈택스 → 2/2 고용·산재토탈) ──────────
   // 카톡·PASS 알림이 겹치지 않도록 홈택스 조회가 끝난 뒤에 고용·산재토탈 인증을 보낸다.
-  const COMWEL_POLL_INTERVAL = 12000;   // 승인 확인 1회당 20P — 12초 간격으로 줄여 소모를 줄인다
-  const COMWEL_POLL_MAX = 7;            // 12초 × 7 ≈ 84초. 승인 전 첫 폴링에서 바로 멈추지 않도록 여유를 둔다
+  // 승인 확인(LoginCheck) 1회 = 20P. 폰에서 바로 승인하는 흐름이니 첫 확인은 짧게(6초),
+  // 이후는 8초 간격. 6초 + 8초×7 ≈ 62초 안에서 자동으로 확인한다(최대 160P).
+  const COMWEL_POLL_FIRST_MS = 6000;    // 인증 알림 발송 후 첫 승인 확인까지
+  const COMWEL_POLL_INTERVAL = 8000;    // 이후 승인 확인 간격
+  const COMWEL_POLL_MAX = 8;            // 자동 확인 최대 횟수
+  // 폰 승인 직후 공단 서버 반영에는 2~5초 시차가 있다. 한 번 미승인이라고 멈추지 않고
+  // 4초 간격으로 최대 3회 더 확인한 뒤에만 안내를 띄운다(회당 20P).
+  const COMWEL_CHECK_RETRY_MAX = 3;
+  const COMWEL_CHECK_RETRY_MS = 4000;
   let comwelUi = { state: "idle", note: "", showCheck: false, showAuth: false };
   let comwelPollTimer = null;
   let comwelPollCount = 0;
+  let comwelCheckRetry = 0;
+  let comwelEpoch = 0;            // 인증 세션 세대 — 늦게 도착한 이전 응답이 화면·폴링을 덮어쓰지 못하게 한다
   let comwelAutoStarted = false;
 
   /** 고객 화면에 영문 오류·내부 코드·API 키·포인트 문구가 절대 노출되지 않도록 한글 안내로 바꾼다 */
@@ -2132,7 +2143,7 @@
     const hint =
       st === "idle" ? "홈택스 인증이 끝나면 고용·산재토탈 간편인증을 자동으로 이어서 보냅니다."
       : st === "authing" ? "고용·산재토탈 간편인증 알림을 보내는 중입니다."
-      : st === "waiting" ? "1/2 홈택스 완료 → 2/2 고용·산재토탈 인증 알림을 방금 보냈어요! 스마트폰에서 한 번 더 승인해 주세요."
+      : st === "waiting" ? "1/2 홈택스 완료 → 2/2 고용·산재토탈 인증 알림을 보냈어요. 스마트폰에서 승인하시면 자동으로 근로자 내역을 불러옵니다. (보통 5~10초)"
       : st === "done" ? "근로자 내역을 확인해 예상 환급 구간에 반영했습니다."
       : "홈택스 인증 후 자동으로 이어집니다.";
     return ''
@@ -2140,8 +2151,9 @@
       + '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:2px 0 6px;">' + step1 + '<span style="font-size:11px;color:#94a3b8;">→</span>' + step2 + "</div>"
       + '<p style="margin:2px 0 6px;">' + esc(hint) + "</p>"
       + '<div id="comwelResult" style="font-size:12px;color:var(--muted);margin-bottom:6px;">' + (comwelUi.note || "") + "</div>"
-      + '<div id="comwelWait" class="' + (comwelUi.showCheck ? "" : "hidden") + '" style="margin-top:4px;">'
-      + '<button type="button" class="mini-btn ghost" id="comwelCheckBtn" onclick="checkComwelData()">승인 완료 · 근로자 내역 불러오기</button></div>'
+      + '<div id="comwelWait" class="' + (comwelUi.showCheck ? "" : "hidden") + '" style="margin-top:2px;">'
+      + '<button type="button" class="mini-btn ghost" id="comwelCheckBtn" style="width:auto;display:inline-block;margin-top:0;padding:4px 9px;font-size:11.5px;font-weight:600;color:#64748b;" onclick="checkComwelData(true)">지금 바로 확인</button>'
+      + '<span style="font-size:11px;color:#94a3b8;margin-left:6px;">자동 확인 중 · 눌러도 자동 확인은 계속됩니다</span></div>'
       + '<button type="button" class="mini-btn ' + (comwelUi.showAuth ? "" : "hidden") + '" id="comwelAuthBtn" style="margin-top:6px;" onclick="startComwelAuth()">고용·산재토탈 간편인증 다시 요청</button>';
   }
 
@@ -2172,7 +2184,10 @@
   async function startComwelAuth(auto) {
     if (!liveSession) return;
     clearTimeout(comwelPollTimer);
+    comwelPollTimer = null;
+    comwelEpoch += 1;      // 이전 대기·재확인 루프(늦게 도착한 응답)를 모두 무효화한다
     comwelPollCount = 0;
+    comwelCheckRetry = 0;
     setComwel({ state: "authing", note: auto ? "홈택스 인증이 끝나 이어서 요청합니다…" : "", showAuth: false, showCheck: false });
     try {
       const res = await fetch("/api/comwel/auth", {
@@ -2192,8 +2207,10 @@
       }
       // 인증 요청 시각을 함께 보관한다 — 서버가 "아직 승인 전"과 "유효시간 만료"를 구분하는 기준.
       comwelSession = Object.assign({}, liveSession, data.auth, { authAt: Date.now() });
-      setComwel({ state: "waiting", note: "승인되면 자동으로 근로자 내역을 불러옵니다.", showAuth: false, showCheck: true });
-      scheduleComwelPoll(COMWEL_POLL_INTERVAL);
+      // 버튼은 바로 띄우지 않는다. 승인 직후 버튼을 누르면 공단 반영 시차 때문에 한 번
+      // 미승인으로 걸려 자동 확인까지 멈추던 문제가 있었다. 안내 문구가 중심이 되게 둔다.
+      setComwel({ state: "waiting", note: "스마트폰에서 승인하시면 자동으로 근로자 내역을 불러옵니다.", showAuth: false, showCheck: false });
+      scheduleComwelPoll(COMWEL_POLL_FIRST_MS);
     } catch (e) {
       setComwel({ state: "idle", note: '<span>' + esc(e.message) + "</span>", showAuth: true });
     }
@@ -2207,9 +2224,10 @@
   async function pollComwelStatus() {
     if (!comwelSession) return;
     if (comwelPollCount >= COMWEL_POLL_MAX) {
-      setComwel({ state: "waiting", showCheck: true, showAuth: true, note: "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 아래 버튼을 눌러 주세요." });
+      setComwel({ state: "waiting", showCheck: true, showAuth: false, note: "스마트폰 승인을 기다리고 있습니다. 승인하셨다면 아래 버튼을 눌러 확인해 주세요." });
       return;
     }
+    const epoch = comwelEpoch;
     comwelPollCount += 1;
     let tickNote = "";
     try {
@@ -2219,8 +2237,11 @@
         body: JSON.stringify(comwelSession)
       });
       const data = await res.json();
+      // 그 사이 새 인증을 요청했거나 수동 확인이 시작됐으면 이 응답은 버린다(중복 과금 방지).
+      if (epoch !== comwelEpoch || !comwelSession) return;
       if (data.authenticated) {
         setComwel({ state: "waiting", note: "승인 확인 완료 · 근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
+        comwelCheckRetry = 0;
         await checkComwelData();
         return;
       }
@@ -2251,7 +2272,11 @@
       }
       tickNote = comwelDetailLine(data.detail, "");
     } catch (_) {}
-    setComwel({ note: "스마트폰 승인을 기다리는 중… (" + comwelPollCount + "/" + COMWEL_POLL_MAX + ")" + tickNote });
+    if (epoch !== comwelEpoch) return;
+    setComwel({
+      showCheck: true,   // 보조 버튼은 첫 확인 뒤부터 조용히 노출한다(자동 확인은 계속된다)
+      note: "스마트폰에서 승인하시면 자동으로 근로자 내역을 불러옵니다. (" + comwelPollCount + "/" + COMWEL_POLL_MAX + " 확인 중)" + tickNote
+    });
     scheduleComwelPoll(COMWEL_POLL_INTERVAL);
   }
 
@@ -2268,9 +2293,12 @@
     return set.size || rows.length;
   }
 
-  async function checkComwelData() {
+  async function checkComwelData(manual) {
     if (!comwelSession || !lastLiveData) return;
     clearTimeout(comwelPollTimer);
+    comwelPollTimer = null;
+    const epoch = comwelEpoch;
+    if (manual) comwelCheckRetry = 0;   // 버튼은 새 확인 시도로 본다(재확인 3회를 다시 준다)
     setComwel({ state: "waiting", note: "근로자 내역을 불러오는 중…", showCheck: false, showAuth: false });
     try {
       const bizNo = liveReportBizNo();
@@ -2289,6 +2317,7 @@
         body: JSON.stringify(Object.assign({}, comwelSession, { bizNo: bizNo }))
       });
       const data = await res.json();
+      if (epoch !== comwelEpoch) return;   // 새 인증 요청이 들어왔으면 이 응답은 버린다
       if (!data.ok || !data.authenticated) {
         if (data.expired) {
           setComwel({
@@ -2300,12 +2329,37 @@
           return;
         }
         if (data.pending) {
+          // 폰 승인 직후엔 공단 서버 반영까지 2~5초 시차가 있다. 한 번 미승인이라고 바로
+          // 멈추지 않고 4초 간격으로 3회 더 확인한 뒤에만 안내를 띄운다(회당 20P).
+          if (comwelCheckRetry < COMWEL_CHECK_RETRY_MAX) {
+            comwelCheckRetry += 1;
+            setComwel({
+              state: "waiting",
+              showCheck: false,
+              showAuth: false,
+              note:
+                "공단 승인 반영을 확인하는 중입니다… (" + comwelCheckRetry + "/" + COMWEL_CHECK_RETRY_MAX + ")" +
+                comwelDetailLine(data.detail, "")
+            });
+            clearTimeout(comwelPollTimer);
+            comwelPollTimer = setTimeout(function () {
+              if (epoch === comwelEpoch) checkComwelData();
+            }, COMWEL_CHECK_RETRY_MS);
+            return;
+          }
+          // 재확인까지 미승인이면 안내 + 보조 버튼. 남은 자동 확인이 있으면 이어서 계속된다.
+          const canAutoResume = comwelPollCount < COMWEL_POLL_MAX;
           setComwel({
             state: "waiting",
             showCheck: true,
-            showAuth: true,
-            note: "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 다시 시도해 주세요." + comwelDetailLine(data.detail, "")
+            showAuth: false,
+            note:
+              (canAutoResume
+                ? "아직 승인 반영이 확인되지 않았습니다. 스마트폰에서 승인하시면 자동으로 이어서 확인합니다."
+                : "아직 승인이 확인되지 않았습니다. 스마트폰에서 승인하신 뒤 아래 버튼을 눌러 확인해 주세요.") +
+              comwelDetailLine(data.detail, "")
           });
+          if (canAutoResume) scheduleComwelPoll(COMWEL_POLL_INTERVAL);
           return;
         }
         // 오류 원문(영문 메시지·틸코 코드)은 고객 화면에 내보내지 않고, 한글 사유만 그대로 보여준다.
