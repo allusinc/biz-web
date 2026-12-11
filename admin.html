@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow, noarchive" />
 <meta name="referrer" content="no-referrer" />
-<meta name="build" content="2026-12-11.01-admin" />
+<meta name="build" content="2026-12-11.02-admin" />
 <title>정밀 수집 (직원 전용) · 도운세무회계</title>
 <style>
   :root{
@@ -155,6 +155,15 @@
   <!-- ══════════ 본 화면 ══════════ -->
   <section id="app" class="hidden">
 
+    <!-- ══════════ 최근 조회 결과 복원 (추가 과금 없음) ══════════ -->
+    <div class="note hidden" id="restoreBar" style="display:flex;gap:10px;align-items:center;justify-content:space-between;flex-wrap:wrap">
+      <span id="restoreText" style="flex:1;min-width:260px">—</span>
+      <span style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn primary small" onclick="restoreLastRun()">최근 조회 결과 불러오기</button>
+        <button class="btn ghost small" onclick="clearLastRun()">지우기</button>
+      </span>
+    </div>
+
     <div class="steps">
       <div class="step on" id="s1"><span class="num">1</span><span><b>접수·동의</b><br>고객 정보 입력</span></div>
       <div class="step" id="s2"><span class="num">2</span><span><b>인증·수집</b><br>홈택스 → 고용·산재</span></div>
@@ -222,6 +231,7 @@
 
     <!-- ── STEP 3 ── -->
     <section id="step3" class="hidden">
+      <div class="note hidden" id="gapBar" style="margin-bottom:14px">—</div>
       <div class="kpis">
         <div class="kpi"><div class="k">5년 납부세액 합계</div><div class="v" id="k1">—</div><div class="x">납부서 3종 합계</div></div>
         <div class="kpi"><div class="k">종소세 결정세액 5년</div><div class="v sm" id="k2">—</div><div class="x">신고서(주민번호 축)</div></div>
@@ -381,6 +391,126 @@
     else { el.textContent = ""; el.classList.add("hidden"); }
   }
 
+  /* ── 최근 조회 결과 보관 (localStorage) ───────────
+     유료 조회는 1회뿐인데 창을 닫으면 결과가 사라졌다.
+     조회가 끝나는 즉시 이 브라우저에 저장해 두고, 다시 열면 "복원"으로
+     추가 과금 없이 같은 화면을 본다. 주민등록번호·휴대폰번호는 저장하지 않는다. */
+  var LS_KEY = "doun.admin.lastRun.v1";
+  function lsGet() {
+    try {
+      var raw = window.localStorage.getItem(LS_KEY);
+      if (!raw) return null;
+      var obj = JSON.parse(raw);
+      if (!obj || !obj.savedAt || !obj.data) return null;
+      return obj;
+    } catch (e) { return null; }
+  }
+  function slimRun(rec) {
+    var out = {
+      v: 1,
+      savedAt: rec.savedAt || new Date().toISOString(),
+      bizNo: rec.bizNo || "",
+      bizName: rec.bizName || "",
+      userName: rec.userName || "",
+      staffName: rec.staffName || "",
+      data: rec.data || null,
+      detail: rec.detail || null,
+      bizSummary: rec.bizSummary || null,
+      selectedBiz: rec.selectedBiz || null,
+      comwelData: rec.comwelData || null
+    };
+    var det = out.detail;
+    if (det) {
+      if (det.incomeReturn) {
+        det.incomeReturn = Object.assign({}, det.incomeReturn, {
+          rows: (det.incomeReturn.rows || []).slice(0, 6),
+          years: (det.incomeReturn.years || []).map(function (y) { return Object.assign({}, y, { sample: null }); })
+        });
+      }
+      if (det.vatReturn) {
+        det.vatReturn = Object.assign({}, det.vatReturn, {
+          rows: (det.vatReturn.rows || []).slice(0, 6),
+          periods: (det.vatReturn.periods || []).slice(0, 40).map(function (p) { return Object.assign({}, p, { sample: null }); })
+        });
+      }
+    }
+    return out;
+  }
+  function lsSet(rec) {
+    try {
+      var json = JSON.stringify(rec);
+      if (json.length > 3500000) { toast("결과가 커서 일부 요약만 저장했습니다."); }
+      window.localStorage.setItem(LS_KEY, json);
+      return true;
+    } catch (e) { return false; }
+  }
+  function saveLastRun() {
+    if (!lastData) return false;
+    var sel = lastData.selectedBiz || {};
+    var s = lastData.bizSummary || {};
+    var rec = slimRun({
+      savedAt: new Date().toISOString(),
+      bizNo: digits(sel.bizNo || s.bizNo || ($("bizNo") ? $("bizNo").value : "")),
+      bizName: sel.bizName || s.bizName || ($("bizName") ? $("bizName").value.trim() : ""),
+      userName: session ? session.userName : "",
+      staffName: staffName,
+      data: lastData.data || null,
+      detail: lastData.detail || null,
+      bizSummary: lastData.bizSummary || null,
+      selectedBiz: lastData.selectedBiz || null,
+      comwelData: comwelData || null
+    });
+    lastSaved = lsSet(rec) ? rec : null;
+    renderRestoreBar();
+    return Boolean(lastSaved);
+  }
+  var lastSaved = null;
+  function renderRestoreBar() {
+    var bar = $("restoreBar"), txt = $("restoreText");
+    if (!bar || !txt) return;
+    // 지금 화면에 결과가 떠 있으면 복원 배너는 필요 없다(새 조회 직후 등).
+    if (lastData) { bar.classList.add("hidden"); return; }
+    var rec = lsGet();
+    if (!rec) { bar.classList.add("hidden"); return; }
+    var when = new Date(rec.savedAt);
+    var label = isNaN(when.getTime()) ? rec.savedAt : when.toLocaleString("ko-KR");
+    var bits = [];
+    if (rec.bizName) bits.push(esc(rec.bizName));
+    if (rec.bizNo) bits.push(fmtBiz(rec.bizNo));
+    txt.innerHTML = "<b>최근 조회 결과가 이 브라우저에 남아 있습니다</b> · " + esc(label) +
+      (bits.length ? " · " + bits.join(" · ") : "") +
+      " — 다시 조회하면 틸코 포인트가 또 나갑니다. 먼저 복원해 보세요.";
+    bar.classList.remove("hidden");
+  }
+  window.restoreLastRun = function () {
+    var rec = lsGet();
+    if (!rec || !rec.data) { toast("복원할 조회 결과가 없습니다."); return; }
+    session = { userName: rec.userName || "", restored: true };
+    if (rec.staffName) { staffName = rec.staffName; $("staffBadge").textContent = "담당 " + staffName; }
+    lastData = {
+      ok: true, restored: true,
+      data: rec.data, detail: rec.detail, bizSummary: rec.bizSummary, selectedBiz: rec.selectedBiz
+    };
+    comwelData = rec.comwelData || null;
+    if ($("bizNo") && rec.bizNo) $("bizNo").value = fmtBiz(rec.bizNo);
+    if ($("bizName") && rec.bizName) $("bizName").value = rec.bizName;
+    renderResults(lastData);
+    if (comwelData) renderWorkers(comwelData);
+    setStep(3);
+    $("waitHint").textContent = "";
+    $("saveNote").textContent = "저장된 결과를 복원했습니다(추가 조회·과금 없음) · 저장 시각 " +
+      (rec.savedAt ? new Date(rec.savedAt).toLocaleString("ko-KR") : "-");
+    toast("최근 조회 결과를 복원했습니다");
+  };
+  window.clearLastRun = function () {
+    try { window.localStorage.removeItem(LS_KEY); } catch (e) {}
+    lastSaved = null;
+    renderRestoreBar();
+    toast("저장된 조회 결과를 지웠습니다.");
+  };
+  // 테스트·진단용(같은 출처 직원 화면에서만 노출) — 저장·복원 로직을 단위 테스트한다.
+  window.__adminStore = { key: LS_KEY, get: lsGet, put: lsSet, save: function () { return saveLastRun(); }, slim: slimRun };
+
   /* ── 입력 포맷 ────────────────────────────────── */
   window.fmtBizNo = function (el) {
     var d = digits(el.value).slice(0, 10);
@@ -442,6 +572,7 @@
       $("gate").classList.add("hidden");
       $("app").classList.remove("hidden");
       $("staffCode").value = "";
+      renderRestoreBar();
     }).catch(function (e) {
       showErr($("gateErr"), e.message);
     }).then(function () {
@@ -597,6 +728,10 @@
       var sum = (d.data && d.data.summary) || {};
       setLine(2, "ok", "수집 완료 · 항목 " + (sum.ok || 0) + "/" + (sum.total || 0) + " 성공");
       renderResults(d);
+      // 창을 닫아도 결과가 날아가지 않게 즉시 이 브라우저에 저장한다(추가 과금 없음).
+      if (saveLastRun()) {
+        $("saveNote").textContent = "결과를 이 브라우저에 저장했습니다. 창을 닫아도 '최근 조회 결과 불러오기'로 다시 볼 수 있습니다.";
+      }
       // 1단계 완료 → 2단계 자동 시작
       setTimeout(function () { if (my === epoch) startComwel(true); }, 1200);
     }).catch(function (e) {
@@ -693,6 +828,7 @@
       renderWorkers(d);
       setStep(3);
       $("waitHint").textContent = "";
+      saveLastRun(); // 고용·산재 결과까지 포함해 갱신
     }).catch(function (e) {
       if (my !== epoch) return;
       setLine(4, "no", e.message);
@@ -731,9 +867,12 @@
     // 표 A
     var rowsA = years.slice().reverse().map(function (y) {
       var inc = incomeByYear[String(y.year)] || {};
+      // 서버가 귀속연도로 다시 묶어 준 값(2026-12-11.02)을 우선 쓰고, 없으면 옛 방식(조회 창 기준)
+      var det = (typeof y.incomeDetermined === "number") ? y.incomeDetermined : inc.determinedTax;
+      var paid = (typeof y.incomePaid === "number") ? y.incomePaid : inc.paidTax;
       return "<tr><td>" + y.year + "</td><td class='num'>" + won(y.revenue) +
         "</td><td class='num'>" + won(y.vatBase) + "</td><td class='num'>" + won(y.taxPaid) +
-        "</td><td class='num'>" + won(inc.determinedTax) + "</td><td class='num'>" + won(inc.paidTax) + "</td></tr>";
+        "</td><td class='num'>" + won(det) + "</td><td class='num'>" + won(paid) + "</td></tr>";
     }).join("");
     if (!rowsA) rowsA = "<tr><td colspan='6' class='muted'>연도별 자료가 없습니다.</td></tr>";
     $("tblYear").querySelector("tbody").innerHTML = rowsA;
@@ -752,19 +891,34 @@
     $("vatNote").textContent = "기수 " + (vat.count || 0) + "건 · 과세표준 합 " + man((vat.totals || {}).taxBase) +
       " · 납부세액 합 " + man((vat.totals || {}).paidTax) + (vat.ok ? "" : " (조회 상태 " + (vat.status || "미확인") + ")");
 
-    // 표 C 종소세 신고서
-    var rowsC = (income.years || []).slice().reverse().map(function (y) {
-      var st = y.rows ? tag("OK", "ok") : tag(y.status || "0건", y.errorCode ? "no" : "amber");
-      return "<tr><td>" + y.year + "</td><td class='num'>" + won(y.taxBase) + "</td><td class='num'>" + won(y.determinedTax) +
-        "</td><td class='num'>" + won(y.paidTax) + "</td><td>" + st + "</td></tr>";
-    }).join("");
+    // 표 C 종소세 신고서 — 행을 **귀속연도**로 붙인다(신고는 다음 해 5월).
+    //  서버가 byAttributionYear 를 주면 그 값으로, 아니면 예전처럼 조회 창 기준으로 그린다.
+    var attrMap = {};
+    (income.byAttributionYear || []).forEach(function (a) { attrMap[String(a.year)] = a; });
+    var hasAttr = Object.keys(attrMap).length > 0;
+    var rowsC = "";
+    if (income.used) {
+      rowsC = years.slice().reverse().map(function (y) {
+        var w = incomeByYear[String(y.year)] || {};
+        var a = attrMap[String(y.year)];
+        var base, det, paid, has;
+        if (hasAttr) { base = a ? a.taxBase : 0; det = a ? a.determinedTax : 0; paid = a ? a.paidTax : 0; has = Boolean(a && a.rows); }
+        else { base = w.taxBase; det = w.determinedTax; paid = w.paidTax; has = Boolean(w.rows); }
+        var st = has ? tag("OK", "ok") : tag((w.status === "OK" ? "0건" : (w.status || "0건")), w.errorCode ? "no" : "amber");
+        return "<tr><td>" + y.year + "</td><td class='num'>" + won(base) + "</td><td class='num'>" + won(det) +
+          "</td><td class='num'>" + won(paid) + "</td><td>" + st + "</td></tr>";
+      }).join("");
+    }
     if (!rowsC) {
       rowsC = "<tr><td colspan='5' class='muted'>" + esc(income.reason || income.note || "신고서 자료가 없습니다.") + "</td></tr>";
     }
     $("tblIncome").querySelector("tbody").innerHTML = rowsC;
     $("incomeNote").textContent = income.used
       ? "축: " + (income.axis || "주민등록번호 13자리") + " · 건수 " + (income.count || 0) +
-        " · 결정세액 합 " + man((income.totals || {}).determinedTax) + (income.note ? " · " + income.note : "")
+        " · 결정세액 합 " + man((income.totals || {}).determinedTax) +
+        (hasAttr ? " · 연도는 귀속연도 기준(신고는 다음 해 5월)" : "") +
+        (income.noData ? " · 홈택스 응답: 자료 없음" : "") +
+        (income.note ? " · " + income.note : "")
       : (income.reason || "조회하지 않았습니다.");
 
     // 표 D 납부서
@@ -778,6 +932,9 @@
     }).join("");
     if (!rowsD) rowsD = "<tr><td colspan='5' class='muted'>납부서 자료가 없습니다.</td></tr>";
     $("tblNapbu").querySelector("tbody").innerHTML = rowsD;
+
+    // 비어 있는 항목 안내 — 0건의 '이유'를 결과 맨 위에 보여준다(예전에는 빈 채로 끝났다)
+    renderGaps(d);
 
     // 검토 포인트
     var pts = [];
@@ -798,16 +955,45 @@
       esc(biz.source || "-") + " · " + esc(biz.diagnosis || "");
     var diags = Array.isArray(d.diagnostics) ? d.diagnostics : [];
     $("diagBox").textContent = diags.map(function (x) {
-      return (x.ok ? "✔ " : "✘ ") + (x.label || x.key) + " · status=" + (x.status || "-") +
-        " · rows=" + (x.rows || 0) + (x.errorCode ? " · code=" + x.errorCode : "") +
+      return (x.ok ? (x.noData ? "○ " : "✔ ") : "✘ ") + (x.label || x.key) + " · status=" + (x.status || "-") +
+        " · rows=" + (x.rows || 0) +
+        (x.windows ? " · 연도창=" + (x.okWindows || 0) + "/" + x.windows : "") +
+        (x.calls ? " · 호출=" + x.calls : "") +
+        (x.noData ? " · 자료없음(홈택스)" : "") +
+        (x.errorCode ? " · code=" + x.errorCode : "")  +
+        (x.shape ? " · " + x.shape : "") +
         (x.message ? " · " + x.message : "");
     }).join("\n") || "진단 정보가 없습니다.";
 
     $("saveNote").textContent = "";
   }
 
-  function renderWorkers(cd) {
-    var rows = (cd.workers && cd.workers.rows) || [];
+  /** 결과가 비어 있는 항목과 그 이유 — 화면(상단 배너)·시트(비고)에 같이 쓴다 */
+  function gapSummary(d) {
+    var gaps = Array.isArray(d.dataGaps) ? d.dataGaps : [];
+    if (!gaps.length) return { text: "", noData: [] };
+    var parts = gaps.map(function (g) {
+      var why = g.noData ? "홈택스: 자료 없음" : (g.message || (g.status === "OK" ? "0건" : (g.status || "미확인")));
+      return g.label + " " + (g.rows || 0) + "건(" + why + ")";
+    });
+    var noData = gaps.filter(function (g) { return g.noData; });
+    var text = "비어 있는 항목 · " + parts.join(" · ");
+    if (noData.length) {
+      text += " — 이 사업자번호의 " + noData.map(function (g) { return g.label; }).join("·") +
+        " 항목은 홈택스가 개인 간편인증 조회로 주지 않았습니다(세무대리 신고분이거나 인증 계정 명의와 사업자번호가 다를 때). 담당 세무사에게 연도별 결정세액을 요청하거나 홈택스 화면 캡처로 확인해 주세요.";
+    }
+    return { text: text, noData: noData };
+  }
+  function renderGaps(d) {
+    var el = $("gapBar");
+    if (!el) return;
+    var g = gapSummary(d);
+    if (!g.text) { el.textContent = ""; el.classList.add("hidden"); return; }
+    el.textContent = g.text;
+    el.classList.remove("hidden");
+  }
+
+  function renderWorkers(cd) {    var rows = (cd.workers && cd.workers.rows) || [];
     var body = rows.slice(0, 100).map(function (r) {
       var nm = pick(r, ["GEUNROJA_NM", "EMP_NM", "NM", "성명"]);
       return "<tr><td>" + esc(nm || "-") + "</td><td>" + ymd(pick(r, ["SJB_JAGYEOK_CHWIDEUK_DT", "GYB_GY_DT", "취득일"])) +
@@ -873,6 +1059,16 @@
       (income.note ? " · " + income.note : "") +
       ((det.notes && det.notes.length) ? " · " + det.notes.join(" / ") : "");
 
+    /* 시트 '비고' — 다음에 또 0건이 나와도 시트만 보고 원인을 알 수 있게 한다.
+       ① 비어 있는 항목과 이유(자료 없음/오류) ② API별 상태·행수·연도창·응답모양·원문 한 줄 */
+    var gapInfo = gapSummary({ dataGaps: d.dataGaps });
+    var diagText = [d.diagLine || "", d.diagReport || ""].filter(function (x) { return x; }).join(" | ");
+    var sheetNote = "";
+    if (gapInfo.text) sheetNote = gapInfo.text;
+    if (diagText) sheetNote += (sheetNote ? " · " : "") + diagText;
+    if (det.notes && det.notes.length) sheetNote += (sheetNote ? " · " : "") + det.notes.join(" / ");
+    if (!sheetNote) sheetNote = detailNote;
+
     var payload = {
       receipt_no: receipt,
       corp_type: "정밀수집(Admin) · 간편인증 완료",
@@ -896,8 +1092,9 @@
       years_detail: yearLines,
       help_detail: d.help && d.help.bookingDuty ? ("기장의무 " + d.help.bookingDuty + " · 추계경비율 " + (d.help.expenseRate || "-")) : "",
       workers_detail: workersText,
-      status_detail: "정밀수집 · 조회 " + ((d.summary && d.summary.ok) || 0) + "/" + ((d.summary && d.summary.total) || 0) + " 성공",
-      detail_json: detailNote.slice(0, 480),
+      status_detail: "정밀수집 · 조회 " + ((d.summary && d.summary.ok) || 0) + "/" + ((d.summary && d.summary.total) || 0) + " 성공" +
+        ((d.dataGaps && d.dataGaps.length) ? " · 빈 항목 " + d.dataGaps.length : ""),
+      detail_json: sheetNote.slice(0, 950),
       biz_status: sel.bizStatus || s.bizStatus || "",
       biz_closed: (sel.bizClosed === true || s.bizClosed === true) ? "Y" : "",
       biz_closed_date: sel.bizClosedDate || s.bizClosedDate || "",

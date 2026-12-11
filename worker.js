@@ -224,7 +224,7 @@ const TILKO_BASE = "https://api.tilko.net";
 /** 한 번의 조회에서 틸코 API 를 부를 수 있는 최대 횟수(Cloudflare subrequest 50 보호) */
 const MAX_TILKO_CALLS = 48;
 const YEARS_BACK = 5;
-const WORKER_VERSION = "2026-12-11.01-admin";
+const WORKER_VERSION = "2026-12-11.02-admin";
 
 /* ------------------------------------------------------------------ */
 /* 담당자 코드 게이트 (2026-12-10.11)                                    */
@@ -1095,7 +1095,7 @@ function countByYear(rows, dateKeys) {
 function sumWindowsByYear(group, amountKeys, dateKeys) {
   const byYear = new Map();
   if (!group || !(group.rowsByYear instanceof Map)) {
-    const rows = findArray(group && group.res) || [];
+    const rows = rowsOf(group && group.res);
     const one = sumByYear(rows, amountKeys, dateKeys);
     return one;
   }
@@ -1227,7 +1227,77 @@ function isEmptyLike(res) {
   if (!res || res.Status === "OK") return false;
   return /개체 참조가 개체의 인스턴스로 설정되지 않았습니다/.test(String(res.TargetMessage || res.Message || ""));
 }
-const rowsOf = (res) => findArray(res) || [];
+/* ------------------------------------------------------------------ */
+/* 행 추출 — 2026-12-11.02                                               */
+/*  틸코 홈택스 응답의 행은 대개 {Status:"OK", Result:{List:[…]}} 이지만    */
+/*  실제 응답 모양은 계열·계정에 따라 갈린다.                                 */
+/*   · Result 가 바로 배열                                                    */
+/*   · Result.List 없이 Result 아래 다른 이름의 배열                          */
+/*   · Result 가 **JSON 문자열**(이중 인코딩)                                 */
+/*   · 랩퍼 없이 금액 필드만 온 단일 행(Result:{stasAmt:…})                   */
+/*  예전 findArray 는 이 중 문자열·단일행을 0건으로 조용히 떨어뜨렸다.        */
+/*  0건은 "자료 없음"과 구분되어야 하므로 extractRows 는 네 모양을 모두 편다. */
+/* ------------------------------------------------------------------ */
+const ROW_KEY_HINT = [
+  "stasAmt",
+  "ogntxSbtrPmtTxamt",
+  "ogntxSbtrScpmTxamt",
+  "dcsTxamt",
+  "TotaAmt",
+  "SumTxamt",
+  "totaTrsAmt",
+  "romAmt",
+  "itrfAmt"
+];
+/** 랩퍼 없이 온 객체가 "행 한 건"인지 — 금액 필드가 있어야 행으로 본다(진단 응답 오인 방지) */
+function looksLikeRow(row) {
+  if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+  const keys = Object.keys(row);
+  if (!keys.length) return false;
+  if (keys.some((k) => /^(status|errorcode|message|targetcode|targetmessage|result|resultdata|resultlist)$/i.test(k))) return false;
+  const lowered = keys.map((k) => k.toLowerCase());
+  return ROW_KEY_HINT.some((k) => lowered.includes(k.toLowerCase()));
+}
+function extractRows(node, depth = 0) {
+  if (!node || depth > 6) return [];
+  if (Array.isArray(node)) return node.filter((x) => x && typeof x === "object");
+  if (typeof node === "string") {
+    // 이중 인코딩된 JSON 문자열 응답
+    const s = node.trim();
+    if (s.length > 1 && (s[0] === "{" || s[0] === "[")) {
+      try {
+        return extractRows(JSON.parse(s), depth + 1);
+      } catch (e) {
+        return [];
+      }
+    }
+    return [];
+  }
+  if (typeof node !== "object") return [];
+  const preferred = ["Result", "ResultData", "ResultList", "List", "list", "Data", "data", "Rows", "rows", "Items", "items"];
+  for (const k of preferred) {
+    if (node[k] === undefined || node[k] === null) continue;
+    const found = extractRows(node[k], depth + 1);
+    if (found.length) return found;
+  }
+  for (const v of Object.values(node)) {
+    if (Array.isArray(v) && v.length && typeof v[0] === "object") return v.filter((x) => x && typeof x === "object");
+  }
+  for (const v of Object.values(node)) {
+    const found = extractRows(v, depth + 1);
+    if (found.length) return found;
+  }
+  // 랩퍼 없이 필드만 온 단일 행(예: Result:{stasAmt:..., ogntxSbtrPmtTxamt:...})
+  if (looksLikeRow(node)) return [node];
+  return [];
+}
+const rowsOf = (res) => extractRows(res);
+/** 홈택스가 "자료 없음"을 Status OK 와 함께 문구로 돌려주는 경우를 구분한다 */
+const NO_DATA_RE = /조회된 데이터가 없습니다|조회 ?결과가 ?없|데이터가 없습니다|자료가 없습니다|내역이 없습니다/;
+function isNoDataLike(res) {
+  if (!res || typeof res !== "object") return false;
+  return NO_DATA_RE.test(String(res.TargetMessage || res.Message || ""));
+}
 /** 여러 기간에서 받은 행을 합친다 — 같은 행이 두 번 오면(기간이 무시된 응답 등) 한 번만 남긴다 */
 function dedupeRows(rows) {
   const seen = new Set();
@@ -1397,7 +1467,9 @@ async function runHometaxGroup(session, body, bizEnc, group) {
       status: out.res?.Status || null,
       errorCode: out.res?.ErrorCode ?? null,
       message: cleanMessage(out.res?.TargetMessage || out.res?.Message) || null,
-      rows: rowsOf(out.res).length
+      rows: rowsOf(out.res).length,
+      // 홈택스가 "조회된 데이터가 없습니다"로 돌려준 창인지(0건의 성격을 가른다)
+      noData: isNoDataLike(out.res)
     });
     if (out.ok) {
       firstOkRes = firstOkRes || out.res;
@@ -1422,10 +1494,14 @@ async function runHometaxGroup(session, body, bizEnc, group) {
 
   const merged = dedupeRows(rows);
   for (const [y, rs] of [...rowsByYear]) rowsByYear.set(y, dedupeRows(rs));
+  const okWindows = windows.filter((w) => w.ok);
+  // 모든 연도창이 "OK + 0행 + 자료 없음 문구"면 홈택스가 이 사업자번호의 자료를 안 주는 것이다.
+  //  이때 기간 없는 기본 조회(30~90일)를 한 번 더 부르면 같은 결과에 포인트만 더 쓴다(2026-12-11.02).
+  const noDataAll = okWindows.length > 0 && okWindows.every((w) => w.rows === 0 && w.noData);
   if (firstOkRes) {
     // 기간을 지정해 "성공"했는데 행이 하나도 없으면, 기간 조건을 무시한 응답일 수 있다.
     // 기간 없이 1회만 더 확인한다(기본 조회창 30~90일 · 50~100P).
-    if (merged.length === 0 && calls < MAX_CALLS_PER_GROUP) {
+    if (merged.length === 0 && calls < MAX_CALLS_PER_GROUP && !noDataAll) {
       calls += 1;
       let noDateOk = null;
       try {
@@ -1438,7 +1514,20 @@ async function runHometaxGroup(session, body, bizEnc, group) {
         return { group, res: { Status: "OK", Result: dedupeRows(got) }, raw: noDateOk, ok: true, rows: got.length, sampleKeys: firstKeysOf(got), windows, calls, emptyRetried: true };
       }
     }
-    return { group, res: { Status: "OK", Result: merged }, raw: firstOkRes, ok: true, rows: merged.length, sampleKeys: firstKeysOf(merged), windows, calls, partial, rowsByYear };
+    return {
+      group,
+      res: { Status: "OK", Result: merged },
+      raw: firstOkRes,
+      ok: true,
+      rows: merged.length,
+      sampleKeys: firstKeysOf(merged),
+      windows,
+      calls,
+      partial,
+      rowsByYear,
+      noData: noDataAll || (merged.length === 0 && isNoDataLike(firstOkRes)),
+      noDataRetrySkipped: noDataAll
+    };
   }
 
   // 모든 기간이 거부됐다 → 날짜를 빼고 1회(예전에 확실히 동작하던 방식).
@@ -1525,7 +1614,7 @@ async function sendHometaxAuthFamily(session, body, path, opts = {}) {
   //   · 통답(Status OK·토큰 오류·사유 있는 오류)이 온 모양은 기억해 다음 호출부터 먼저 쓴다.
   const wantRows = Boolean(opts.wantRows);
   const isLight = /logincheck/i.test(path);
-  const okEnough = (r) => r?.Status === "OK" && (!wantRows || (findArray(r) || []).length > 0);
+  const okEnough = (r) => r?.Status === "OK" && (!wantRows || rowsOf(r).length > 0);
   const shapes = isLight
     ? [
         { shape: "object", phone: "number" }, // 데모 문서 표기(UserCellphoneNumber) + Auth 객체
@@ -1572,7 +1661,7 @@ async function sendHometaxAuthFamily(session, body, path, opts = {}) {
     // 규격이 통과한 응답이면 필드 모양을 더 바꾸지 않는다.
     // (단, 사업장 목록이 OK+0행인 경우는 .11 대로 별칭을 바꿔 **한 번만** 더 본다.
     //  모양이 4개라 그대로 두면 0행 계정에서 200P×4 = 800P 가 나간다 — 2026-12-10.14 상한)
-    const emptyOk = wantRows && res?.Status === "OK" && (findArray(res) || []).length === 0;
+    const emptyOk = wantRows && res?.Status === "OK" && rowsOf(res).length === 0;
     if (emptyOk) emptyOkSeen += 1;
     const decided = !emptyOk && !generic && !isParamError(res) &&
       (res?.Status === "OK" || isAuthFail(res) || Boolean(String(res?.TargetCode || "").trim()));
@@ -1683,6 +1772,17 @@ function buildHometaxNotes(diagnostics, { nowYear }) {  const notes = [];
       (idr.rows || 0) > 0
         ? "종합소득세 납부서는 사업자등록번호 조회에서 0건이라 주민등록번호로 한 번 더 조회해 납부세액을 채웠습니다."
         : "종합소득세 납부서는 사업자등록번호·주민등록번호 조회 모두에서 확인되지 않았습니다(담당 세무사 확인)."
+    );
+  }
+  // 홈택스가 "조회된 데이터가 없습니다"로 돌려준 항목 — 오류가 아니라 **자료·권한 문제**다.
+  //  (예전에는 이 0건에 아무 설명이 없어 화면이 빈 채로 끝났다. 2026-12-11.02)
+  const noDataDocs = diagnostics.filter((d) => d.noData && !d.skipped);
+  if (noDataDocs.length) {
+    const labels = noDataDocs.map((d) => d.label).join(", ");
+    const calls = noDataDocs.reduce((a, d) => a + (d.calls || 0), 0);
+    notes.push(
+      `${labels} 항목은 홈택스가 "조회된 데이터가 없습니다"로 응답했습니다(API ${noDataDocs.length}종 · 호출 ${calls}회 과금). ` +
+        "파라미터·응답 형식 문제가 아니라 이 사업자번호의 신고서·납부서가 개인 간편인증 조회에 잡히지 않는 경우입니다 — 세무대리(세무사) 신고분이거나, 인증한 홈택스 계정 명의와 사업자번호가 다를 때 이렇게 옵니다. 담당 세무사에게 연도별 결정세액을 요청하거나 홈택스 화면 캡처로 확인해 주세요."
     );
   }
   const hard = diagnostics.filter((d) => !d.ok && !d.optional && !d.skipped && !d.empty);
@@ -1810,7 +1910,8 @@ function buildHometaxDiagLine(diagnostics) {
   if (!Array.isArray(diagnostics) || !diagnostics.length) return "";
   const parts = diagnostics.map((d) => {
     const tag = DIAG_SHORT[d.key] || d.key;
-    const mark = d.skipped ? "-" : d.ok ? (d.emptyRetried ? "R" : "O") : d.empty ? "E" : "X";
+    // N = 홈택스가 "자료 없음"으로 답한 0건(오류·파싱 실패와 구분)
+    const mark = d.skipped ? "-" : d.ok ? (d.rows ? (d.emptyRetried ? "R" : "O") : d.noData ? "N" : "O") : d.empty ? "E" : "X";
     const extra = d.ok ? String(d.rows ?? 0) : d.errorCode ? String(d.errorCode) : "-";
     return `${tag}${mark}${extra}`;
   });
@@ -1818,6 +1919,29 @@ function buildHometaxDiagLine(diagnostics) {
   const emptyOk = diagnostics.find((d) => d.ok && (d.rows || 0) === 0 && d.shape);
   const shape = emptyOk ? ` · ${DIAG_SHORT[emptyOk.key] || emptyOk.key} ${emptyOk.shape}` : "";
   return (`진단 ${parts.join(" ")}${shape}`).slice(0, 300);
+}
+/**
+ * 시트 '비고'에 남길 API별 한 줄 진단 (2026-12-11.02)
+ *  다음에 또 0건이 나와도 시트만 보고 "자료 없음인지·응답 모양이 다른지·몇 회 불렀는지"를
+ *  바로 알 수 있게 상태·행수·연도창·호출수·응답모양·원문을 한 줄로 묶는다.
+ */
+function buildHometaxDiagReport(diagnostics) {
+  if (!Array.isArray(diagnostics) || !diagnostics.length) return "";
+  return diagnostics
+    .map((d) => {
+      const bits = [`${DIAG_SHORT[d.key] || d.key}=${d.status || "-"}`];
+      bits.push(`rows:${d.rows ?? 0}`);
+      bits.push(`win:${d.okWindows ?? 0}/${d.windows ?? 0}`);
+      if (d.windowRows && d.windowRows.length) bits.push(`perY:${d.windowRows.map((w) => `${w.y}:${w.rows}`).join(",")}`);
+      bits.push(`calls:${d.calls ?? "-"}`);
+      if (d.noData) bits.push("noData");
+      if (d.dateFallback) bits.push("dateFallback");
+      if (d.emptyRetried) bits.push("emptyRetried");
+      if (d.shape) bits.push(d.shape);
+      if (d.message) bits.push(`msg:${d.message}`);
+      return bits.join(" ");
+    })
+    .join(" | ");
 }
 
 /* ------------------------------------------------------------------ */
@@ -1921,8 +2045,20 @@ function buildDetailBundle(ctx) {
         sample: safeDetailRow(first)
       };
     });
-    const all = findArray(incomeGroup.res) || [];
+    const all = rowsOf(incomeGroup.res);
     const totalOf = (key) => all.reduce((a, r) => a + (toNum(lowerGet(r, key)) || 0), 0);
+    /* 귀속연도별 합산 — 신고서는 보통 다음 해 5월에 들어오므로 창 연도와 귀속연도가 다르다 */
+    const attr = new Map();
+    for (const r of all) {
+      const ay = yearOfRow(lowerMap(r), ["txnrmEndDt", "txnrmStrtDt", "sbmsYm", "rtnDt", "pymnYm", "txnrmYm"]);
+      if (!ay) continue;
+      const acc = attr.get(ay) || { year: ay, rows: 0, taxBase: 0, determinedTax: 0, paidTax: 0 };
+      acc.rows += 1;
+      acc.taxBase += toNum(lowerGet(r, "stasAmt")) || 0;
+      acc.determinedTax += toNum(lowerGet(r, "dcsTxamt")) || 0;
+      acc.paidTax += toNum(lowerGet(r, "ogntxSbtrPmtTxamt")) || toNum(lowerGet(r, "ogntxSbtrScpmTxamt")) || 0;
+      attr.set(ay, acc);
+    }
     income = {
       used: true,
       label: "종합소득세 신고서",
@@ -1932,19 +2068,22 @@ function buildDetailBundle(ctx) {
       ok: Boolean(incomeGroup.ok),
       count: all.length,
       years: yearDetail,
+      byAttributionYear: [...attr.values()].sort((a, b) => b.year - a.year),
       totals: {
         taxBase: totalOf("stasAmt"),
         determinedTax: totalOf("dcsTxamt"),
         paidTax: totalOf("ogntxSbtrPmtTxamt")
       },
       rows: all.slice(0, 80).map((r) => safeDetailRow(r)),
+      noData: Boolean(incomeGroup.noData),
+      shape: describeHometaxShape(incomeGroup.res),
       note: all.length ? null : "종합소득세 신고서 응답에 행이 없습니다(신고 이력 없음 또는 주민번호 축 불일치)."
     };
   }
 
   /* 2) 부가가치세 신고서 — 기수(과세기간)별 원시 항목 */
   const vatGroup = byKey ? byKey["vatReturn"] : null;
-  const vatRows = vatGroup ? findArray(vatGroup.res) || [] : [];
+  const vatRows = vatGroup ? rowsOf(vatGroup.res) : [];
   const vatPeriods = vatRows
     .map((r) => {
       const start = String(lowerGet(r, "txnrmStrtDt") || "");
@@ -2031,7 +2170,7 @@ function buildDetailBundle(ctx) {
 
   return {
     mode: "admin",
-    version: "detail-2026-12-11.01",
+    version: "detail-2026-12-11.02",
     generatedAt: new Date().toISOString(),
     incomeReturn: income,
     vatReturn,
@@ -2102,10 +2241,10 @@ async function collectHometax(session, body, bizNo, opts = {}) {
 
   // 현금영수증·전자세금계산서는 기간을 지정할 수 없는 API라 기본 조회창(최근 90일) 응답만 온다.
   // 그래서 행 날짜로 연도를 나누고, 날짜가 비어 있는 행은 "최근 90일"이므로 올해로 본다.
-  const cashSalesRows = findArray(resOf("cashSales")) || [];
-  const cashPurchaseRows = findArray(resOf("cashPurchase")) || [];
-  const salesRows = findArray(resOf("sales")) || [];
-  const purchaseRows = findArray(resOf("purchase")) || [];
+  const cashSalesRows = rowsOf(resOf("cashSales"));
+  const cashPurchaseRows = rowsOf(resOf("cashPurchase"));
+  const salesRows = rowsOf(resOf("sales"));
+  const purchaseRows = rowsOf(resOf("purchase"));
   const cashSalesByYear = sumWindowsByYear(byKey["cashSales"], CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
   const cashPurchaseByYear = sumWindowsByYear(byKey["cashPurchase"], CASH_AMT_KEYS, ["trsDt", "trsDtm"]);
   const cashSalesCount = countByYear(cashSalesRows, ["trsDt", "trsDtm"]);
@@ -2123,7 +2262,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
 
   // 부가세 신고서: 행의 stasAmt = 공급가액(과세표준). 음식점·소매업처럼 카드·배달 매출이
   // 대부분이라 전자세금계산서가 없는 업종은 이 값이 사실상 유일한 연매출 근거다.
-  const vatRowsRaw = findArray(resOf("vatReturn")) || [];
+  const vatRowsRaw = rowsOf(resOf("vatReturn"));
   // 정기·수정신고가 같이 오면 과세기간별로 마지막 접수분만 남긴다.
   const vatRows = keepLatestPerPeriod(vatRowsRaw, ["txnrmStrtDt", "txnrmEndDt", "stmnKndCd", "itrfCd"], ["frsRgtDtm", "rtnDt", "sbmsYm"]);
   const vatByYear = sumWindowsByYear(byKey["vatReturn"], VAT_BASE_KEYS, ["txnrmStrtDt", "txnrmEndDt", "rtnDt", "sbmsYm"]);
@@ -2169,7 +2308,7 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     ["napbuWht", "원천세 납부서"]
   ]) {
     const res = resOf(key);
-    const rows = findArray(res) || [];
+    const rows = rowsOf(res);
     const paid = sumByKey(rows, NAPBU_AMT_KEYS);
     const byYear = sumWindowsByYear(byKey[key], NAPBU_AMT_KEYS, ["rtnDt", "sbmsYm", "txnrmStrtDt", "pymnYm"]);
     taxDocs[key] = {
@@ -2188,13 +2327,38 @@ async function collectHometax(session, body, bizNo, opts = {}) {
   }
   for (const row of yearRows) row.taxPaid = taxByYear.get(row.year) || 0;
 
+  /* 종합소득세 신고서를 **귀속연도**로 다시 묶는다 (2026-12-11.02)
+   *  종소세 신고는 보통 다음 해 5월에 이뤄진다 ➜ 조회 연도창(2026)에 2025 귀속 신고서가 들어온다.
+   *  예전에는 창 연도 그대로 표에 붙여 2025 귀속 신고서가 2026행에 앉고 2025행은 0으로 보였다.
+   *  행의 과세기간(txnrmStrtDt/EndDt)·신고연월로 귀속연도를 계산해 따로 합산한다. */
+  const ATTR_DATE_KEYS = ["txnrmEndDt", "txnrmStrtDt", "sbmsYm", "rtnDt", "pymnYm", "txnrmYm"];
+  const incomeRowsAll = rowsOf(resOf("incomeReturn"));
+  const incomeByAttrYear = new Map();
+  for (const r of incomeRowsAll) {
+    const y = yearOfRow(lowerMap(r), ATTR_DATE_KEYS);
+    if (!y) continue;
+    const acc = incomeByAttrYear.get(y) || { year: y, rows: 0, taxBase: 0, determinedTax: 0, paidTax: 0 };
+    acc.rows += 1;
+    acc.taxBase += toNum(lowerGet(r, "stasAmt")) || 0;
+    acc.determinedTax += toNum(lowerGet(r, "dcsTxamt")) || 0;
+    acc.paidTax += toNum(lowerGet(r, "ogntxSbtrPmtTxamt")) || toNum(lowerGet(r, "ogntxSbtrScpmTxamt")) || 0;
+    incomeByAttrYear.set(y, acc);
+  }
+  for (const row of yearRows) {
+    const a = incomeByAttrYear.get(row.year);
+    row.incomeRows = a ? a.rows : 0;
+    row.incomeTaxBase = a ? a.taxBase : 0;
+    row.incomeDetermined = a ? a.determinedTax : 0;
+    row.incomePaid = a ? a.paidTax : 0;
+  }
+
   // 신고도움: 기장의무·경비율 + 홈택스 세션의 사업자 정보(상호·사업자번호·상태·폐업일)
   const helpRes = resOf("help");
   const help = summarizeIncomeTaxHelp(helpRes, nowYear);
   // 이월세액(이월결손금·결손금 소급공제) 여부 — 있음/없음/확인불가
   const carryoverTax = summarizeCarryover(helpRes);
 
-  const payrollRows = findArray(resOf("payroll")) || [];
+  const payrollRows = rowsOf(resOf("payroll"));
   const payrollTotal = sumByKey(payrollRows, ["JigeubGeumAk", "TotalAmount", "SumAmount", "Amount"]).total;
 
   const diagnostics = results.map((r) => {
@@ -2214,22 +2378,49 @@ async function collectHometax(session, body, bizNo, opts = {}) {
       windows: w.length,
       okWindows: w.filter((x) => x.ok).length,
       failedWindows: failedWindows.slice(0, 6).map((x) => ({ year: x.year, errorCode: x.errorCode, message: x.message })),
+      // 연도창별 행 수 — 다음에 문제가 생겨도 "어느 해만 빠졌는지"를 진단만 보고 알 수 있게 한다.
+      windowRows: w.slice(0, 8).map((x) => ({ y: x.year, ok: x.ok ? 1 : 0, rows: x.rows || 0, ...(x.noData ? { nd: 1 } : {}) })),
       dateFallback: Boolean(r.dateFallback),
       emptyRetried: Boolean(r.emptyRetried),
+      // 홈택스가 "조회된 데이터가 없습니다"로 답한 항목 — 오류가 아니라 자료·권한 문제다.
+      noData: Boolean(r.noData) || isNoDataLike(r.res),
+      noDataRetrySkipped: Boolean(r.noDataRetrySkipped),
       partial: Boolean(r.partial) || (w.length > 0 && w.filter((x) => x.ok).length < w.length && !r.dateFallback),
       calls: r.calls ?? null,
       attempts: r.attempts ?? null,
       skipped: Boolean(r.skipped),
       empty: Boolean(r.emptyLike),
-      rows: r.rows ?? (findArray(r.res) || []).length,
+      rows: r.rows ?? rowsOf(r.res).length,
       keys: r.sampleKeys || null,
       identityRetry: r.identityRetry || null,
-      shape: Boolean(r.ok) && (r.rows || 0) === 0 ? describeHometaxShape(r.res) : null
+      // 응답 모양은 0건일 때뿐 아니라 항상 남긴다(행이 왔는데 왜 못 읽었는지 추적용).
+      shape: describeHometaxShape(r.res)
     };
   });
 
   const notes = buildHometaxNotes(diagnostics, { nowYear });
   const diagLine = buildHometaxDiagLine(diagnostics);
+  const diagReport = buildHometaxDiagReport(diagnostics);
+  /** 결과 화면·시트가 "무엇이 비었고 왜 비었는지" 바로 보여줄 수 있게 따로 모은다 */
+  const dataGaps = diagnostics
+    .filter((d2) => {
+      if (d2.skipped) return false;
+      if (d2.key === "help") return false; // 신고도움은 행 목록이 아니라 요약 응답이다
+      if (d2.optional) return false; // 지급명세서 등 선택 항목의 0건은 보고 대상이 아니다
+      if (d2.noData) return true;
+      if (d2.ok) return (d2.rows || 0) === 0;
+      return !d2.empty;
+    })
+    .map((d2) => ({
+      key: d2.key,
+      label: d2.label,
+      status: d2.status || null,
+      rows: d2.rows || 0,
+      noData: Boolean(d2.noData),
+      errorCode: d2.errorCode ?? null,
+      message: d2.message || null,
+      shape: d2.shape || null
+    }));
 
   // ── 비공개 정밀 수집(detailMode) 상세 ──────────────────────────────
   //  영업용 호출(opts.detailMode 없음)은 detail === null 이며 응답 키도 늘지 않는다.
@@ -2285,6 +2476,8 @@ async function collectHometax(session, body, bizNo, opts = {}) {
     },
     diagnostics,
     diagLine,
+    diagReport,
+    dataGaps,
     detail,
     notes
   };
