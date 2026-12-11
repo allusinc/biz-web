@@ -1149,7 +1149,9 @@
     $("tblPayroll").querySelector("tbody").innerHTML = "";
     $("points").innerHTML = "";
     $("saveNote").textContent = "";
+    var gb = $("gapBar"); if (gb) { gb.textContent = ""; gb.classList.add("hidden"); }
     setStep(1);
+    renderRestoreBar(); // 방금 본 결과가 저장돼 있으면 바로 복원할 수 있게 배너를 다시 띄운다
   };
 
   // 화면 복귀 시 승인 확인을 앞당긴다(중복 과금 방지 가드를 두고 1회만).
